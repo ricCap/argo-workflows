@@ -136,7 +136,7 @@ const reconcileTaskSetNodeID = "http-template-fqgsf-2338098285"
 // newReconcileTaskSetWoc builds an operation context for the reconcile-task-set
 // workflow and its task set, after mutate (if any) adjusts them. The task set is
 // created and the informers are given time to see it.
-func newReconcileTaskSetWoc(t *testing.T, mutate func(wf *wfv1.Workflow, ts *wfv1.WorkflowTaskSet), options ...any) (*wfOperationCtx, *WorkflowController) {
+func newReconcileTaskSetWoc(t *testing.T, mutate func(wf *wfv1.Workflow, ts *wfv1.WorkflowTaskSet)) (*wfOperationCtx, *WorkflowController) {
 	t.Helper()
 	wf := wfv1.MustUnmarshalWorkflow("@testdata/taskset/reconcile-task-set-with-memoization-workflow.yaml")
 	var ts wfv1.WorkflowTaskSet
@@ -145,7 +145,7 @@ func newReconcileTaskSetWoc(t *testing.T, mutate func(wf *wfv1.Workflow, ts *wfv
 		mutate(wf, &ts)
 	}
 	ctx := logging.TestContext(t.Context())
-	cancel, controller := newController(ctx, append([]any{wf, ts}, options...)...)
+	cancel, controller := newController(ctx, wf, ts)
 	t.Cleanup(cancel)
 	_, err := controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskSets("default").Create(ctx, &ts, v1.CreateOptions{})
 	require.NoError(t, err)
@@ -329,6 +329,24 @@ spec:
       suspend: {}
 `
 
+// reportTaskSetResult acts as the agent for a task set holding one task: it
+// reports that task's node as phase and returns the node's ID.
+func reportTaskSetResult(ctx context.Context, t *testing.T, controller *WorkflowController, name string, phase wfv1.NodePhase) string {
+	t.Helper()
+	taskSets := controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskSets("default")
+	ts, err := taskSets.Get(ctx, name, v1.GetOptions{})
+	require.NoError(t, err)
+	require.Len(t, ts.Spec.Tasks, 1)
+	var nodeID string
+	for id := range ts.Spec.Tasks {
+		nodeID = id
+	}
+	ts.Status.Nodes = map[string]wfv1.NodeResult{nodeID: {Phase: phase}}
+	_, err = taskSets.UpdateStatus(ctx, ts, v1.UpdateOptions{})
+	require.NoError(t, err)
+	return nodeID
+}
+
 // dispatchTaskSetChain runs the first operation of taskSetChainWf, which hands
 // the driver to the agent, then has the agent report the driver as phase and
 // waits for the informer to see it. It returns a fresh operation context and
@@ -340,20 +358,9 @@ func dispatchTaskSetChain(ctx context.Context, t *testing.T, mutate func(wf *wfv
 	t.Cleanup(cancel)
 	woc := newWorkflowOperationCtx(ctx, wf, controller)
 	woc.operate(ctx)
-
-	taskSets := controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskSets("default")
-	ts, err := taskSets.Get(ctx, wf.Name, v1.GetOptions{})
-	require.NoError(t, err)
-	require.Len(t, ts.Spec.Tasks, 1)
-	var driverID string
-	for id := range ts.Spec.Tasks {
-		driverID = id
-	}
 	require.Nil(t, woc.wf.Status.Nodes.FindByDisplayName("component"))
 
-	ts.Status.Nodes = map[string]wfv1.NodeResult{driverID: {Phase: phase}}
-	_, err = taskSets.UpdateStatus(ctx, ts, v1.UpdateOptions{})
-	require.NoError(t, err)
+	driverID := reportTaskSetResult(ctx, t, controller, wf.Name, phase)
 	require.Eventually(t, func() bool {
 		got, err := woc.getWorkflowTaskSet()
 		return err == nil && got != nil && got.Status.Nodes[driverID].Phase == phase
@@ -395,4 +402,57 @@ func TestTaskSetResultMergedOnShutdown(t *testing.T) {
 			assert.Equal(t, "Stopped with strategy '"+string(strategy)+"'", woc.wf.Status.Message)
 		})
 	}
+}
+
+// A result that has arrived when the workflow has passed its deadline is
+// merged, as a pod node's task result is, rather than the node being failed for
+// the deadline, and the workflow still fails.
+func TestTaskSetResultMergedAfterDeadline(t *testing.T) {
+	ctx := logging.TestContext(t.Context())
+	woc, driverID := dispatchTaskSetChain(ctx, t, func(wf *wfv1.Workflow) {
+		wf.Spec.ActiveDeadlineSeconds = new(int64(1))
+		wf.Status.StartedAt = v1.NewTime(time.Now().Add(-time.Hour))
+	}, wfv1.NodeSucceeded)
+	woc.operate(ctx)
+	assert.Equal(t, wfv1.NodeSucceeded, woc.wf.Status.Nodes[driverID].Phase, "the arrived result is merged")
+
+	// The dependant starts in that operation; the next one, which its suspend
+	// node requeues at the deadline, fails it and the workflow.
+	woc = newWorkflowOperationCtx(ctx, woc.wf.DeepCopy(), woc.controller)
+	woc.operate(ctx)
+	component := woc.wf.Status.Nodes.FindByDisplayName("component")
+	require.NotNil(t, component)
+	assert.Equal(t, wfv1.NodeFailed, component.Phase)
+	assert.Equal(t, "Step exceeded its deadline", component.Message)
+	assert.Equal(t, wfv1.NodeSucceeded, woc.wf.Status.Nodes[driverID].Phase)
+	assert.Equal(t, wfv1.WorkflowFailed, woc.wf.Status.Phase)
+}
+
+// A task set result that matches no node makes the merge fail. The error is
+// logged, and the HTTP and plugin nodes started in the same operation are still
+// handed to the agent.
+func TestTaskSetMergeErrorDoesNotBlockDispatch(t *testing.T) {
+	ctx := logging.TestContext(t.Context())
+	wf := wfv1.MustUnmarshalWorkflow(taskSetChainWf)
+	cancel, controller := newController(ctx, wf, defaultServiceAccount)
+	t.Cleanup(cancel)
+	taskSets := controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskSets(wf.Namespace)
+	_, err := taskSets.Create(ctx, &wfv1.WorkflowTaskSet{
+		ObjectMeta: v1.ObjectMeta{Name: wf.Name, Namespace: wf.Namespace},
+		Status:     wfv1.WorkflowTaskSetStatus{Nodes: map[string]wfv1.NodeResult{"no-such-node": {Phase: wfv1.NodeSucceeded}}},
+	}, v1.CreateOptions{})
+	require.NoError(t, err)
+	woc := newWorkflowOperationCtx(ctx, wf, controller)
+	require.Eventually(t, func() bool {
+		ts, getErr := woc.getWorkflowTaskSet()
+		return getErr == nil && ts != nil
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Error(t, woc.mergeTaskSetResults(ctx), "the result for no node makes the merge fail")
+
+	woc.operate(ctx)
+	driver := woc.wf.Status.Nodes.FindByDisplayName("driver")
+	require.NotNil(t, driver)
+	ts, err := taskSets.Get(ctx, wf.Name, v1.GetOptions{})
+	require.NoError(t, err)
+	assert.Contains(t, ts.Spec.Tasks, driver.ID, "the driver is dispatched despite the merge error")
 }

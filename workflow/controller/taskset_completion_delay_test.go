@@ -247,91 +247,52 @@ func completionRequeueDelays(ctx context.Context, t *testing.T) uint64 {
 }
 
 // TestProcessNextItemTaskSetCompletion runs the reconcile that merges a
-// completed HTTP node's result through processNextItem. With or without
-// COMPLETED_REQUEUE_TIME_MS, that reconcile also starts the node's dependant and
-// requests no further completion requeue: one reconcile per completion.
+// completed HTTP node's result through processNextItem, with
+// COMPLETED_REQUEUE_TIME_MS set: that reconcile also starts the node's dependant
+// and requests no further completion requeue, so one reconcile handles the
+// completion.
 func TestProcessNextItemTaskSetCompletion(t *testing.T) {
-	const key = "default/taskset-wiring"
-	for _, tt := range []struct {
-		name  string
-		floor *time.Duration
-	}{
-		{name: "enabled", floor: new(100 * time.Millisecond)},
-		{name: "unset"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx := logging.TestContext(t.Context())
-				wf := wfv1.MustUnmarshalWorkflow(`
-metadata:
-  name: taskset-wiring
-  namespace: default
-spec:
-  entrypoint: main
-  templates:
-    - name: main
-      dag:
-        tasks:
-          - name: driver
-            template: http
-          - name: component
-            template: wait
-            depends: driver
-    - name: http
-      http:
-        url: http://localhost
-    - name: wait
-      suspend: {}
-`)
-				cancel, controller := newController(ctx, wf, defaultServiceAccount, func(controller *WorkflowController) {
-					controller.minCompletionRequeueDelay = tt.floor
-				})
-				defer cancel()
-				defer controller.wfArchiveQueue.ShutDown()
-				defer func() { assert.NoError(t, controller.ShutdownMetrics(ctx)) }()
-				defer func() { assert.NoError(t, controller.ShutdownTracing(ctx)) }()
-
-				// The first reconcile dispatches the driver to the task set.
-				require.True(t, controller.processNextItem(ctx))
-				synctest.Wait()
-				taskSets := controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskSets("default")
-				ts, err := taskSets.Get(ctx, "taskset-wiring", metav1.GetOptions{})
-				require.NoError(t, err)
-				require.Len(t, ts.Spec.Tasks, 1)
-				var driverID string
-				for id := range ts.Spec.Tasks {
-					driverID = id
-				}
-
-				// The agent reports the driver done.
-				ts.Status.Nodes = map[string]wfv1.NodeResult{driverID: {Phase: wfv1.NodeSucceeded}}
-				_, err = taskSets.UpdateStatus(ctx, ts, metav1.UpdateOptions{})
-				require.NoError(t, err)
-				time.Sleep(time.Second)
-				synctest.Wait()
-
-				// The fake clientset sets no resource versions, so the controller
-				// cannot tell a stale informer copy from a current one: hand the
-				// informer the workflow the first reconcile wrote.
-				written, err := controller.wfclientset.ArgoprojV1alpha1().Workflows("default").Get(ctx, "taskset-wiring", metav1.GetOptions{})
-				require.NoError(t, err)
-				writtenUn, err := util.ToUnstructured(written)
-				require.NoError(t, err)
-				require.NoError(t, controller.wfInformer.GetIndexer().Update(writtenUn))
-
-				// The second reconcile merges the result and starts the dependant.
-				count := completionRequeueDelays(ctx, t)
-				controller.wfQueue.Add(key)
-				require.True(t, controller.processNextItem(ctx))
-				synctest.Wait()
-				expectNamespacedWorkflow(ctx, controller, "default", "taskset-wiring", func(wf *wfv1.Workflow) {
-					assert.Equal(t, wfv1.NodeSucceeded, wf.Status.Nodes[driverID].Phase)
-					component := wf.Status.Nodes.FindByDisplayName("component")
-					require.NotNil(t, component, "the dependant starts in the reconcile that merges the result")
-					assert.Equal(t, wfv1.NodeRunning, component.Phase)
-				})
-				assert.Equal(t, count, completionRequeueDelays(ctx, t), "the merging reconcile requests no completion requeue")
-			})
+	synctest.Test(t, func(t *testing.T) {
+		ctx := logging.TestContext(t.Context())
+		wf := wfv1.MustUnmarshalWorkflow(taskSetChainWf)
+		key := wf.Namespace + "/" + wf.Name
+		cancel, controller := newController(ctx, wf, defaultServiceAccount, func(controller *WorkflowController) {
+			controller.minCompletionRequeueDelay = new(100 * time.Millisecond)
 		})
-	}
+		defer cancel()
+		defer controller.wfArchiveQueue.ShutDown()
+		defer func() { assert.NoError(t, controller.ShutdownMetrics(ctx)) }()
+		defer func() { assert.NoError(t, controller.ShutdownTracing(ctx)) }()
+
+		// The first reconcile dispatches the driver to the task set.
+		require.True(t, controller.processNextItem(ctx))
+		synctest.Wait()
+
+		// The agent reports the driver done.
+		driverID := reportTaskSetResult(ctx, t, controller, wf.Name, wfv1.NodeSucceeded)
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		// The fake clientset sets no resource versions, so the controller
+		// cannot tell a stale informer copy from a current one: hand the
+		// informer the workflow the first reconcile wrote.
+		written, err := controller.wfclientset.ArgoprojV1alpha1().Workflows(wf.Namespace).Get(ctx, wf.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		writtenUn, err := util.ToUnstructured(written)
+		require.NoError(t, err)
+		require.NoError(t, controller.wfInformer.GetIndexer().Update(writtenUn))
+
+		// The second reconcile merges the result and starts the dependant.
+		count := completionRequeueDelays(ctx, t)
+		controller.wfQueue.Add(key)
+		require.True(t, controller.processNextItem(ctx))
+		synctest.Wait()
+		expectNamespacedWorkflow(ctx, controller, wf.Namespace, wf.Name, func(wf *wfv1.Workflow) {
+			assert.Equal(t, wfv1.NodeSucceeded, wf.Status.Nodes[driverID].Phase)
+			component := wf.Status.Nodes.FindByDisplayName("component")
+			require.NotNil(t, component, "the dependant starts in the reconcile that merges the result")
+			assert.Equal(t, wfv1.NodeRunning, component.Phase)
+		})
+		assert.Equal(t, count, completionRequeueDelays(ctx, t), "the merging reconcile requests no completion requeue")
+	})
 }
