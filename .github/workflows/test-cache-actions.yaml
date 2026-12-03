@@ -1,6 +1,6 @@
 name: Test cache actions
 
-# Checks the setup-go, setup-node and cache-on-push actions: a save in one job
+# Checks the setup-go and setup-node actions: a save in one job
 # is restored exactly by the next, a changed dependency file falls back to the
 # previous entry, actions/setup-go reads the entries ours write, and by default
 # only pushes save. Every job appends the run ID to go.mod or ui/yarn.lock, so
@@ -13,7 +13,6 @@ on:
       - "main"
       - "release-*"
     paths:
-      - .github/actions/cache-on-push/**
       - .github/actions/setup-go/**
       - .github/actions/setup-node/**
       - .github/workflows/test-cache-actions.yaml
@@ -22,7 +21,6 @@ on:
       - "main"
       - "release-*"
     paths:
-      - .github/actions/cache-on-push/**
       - .github/actions/setup-go/**
       - .github/actions/setup-node/**
       - .github/workflows/test-cache-actions.yaml

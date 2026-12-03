@@ -1,8 +1,9 @@
 name: Set up Node
 description: >-
-  actions/setup-node, with the yarn cache for ui/yarn.lock saved only on pushes
-  (see cache-on-push). Path and key follow actions/cache's Yarn 1 recipe:
+  actions/setup-node, with the yarn cache for ui/yarn.lock saved only on pushes.
+  Path and key follow actions/cache's Yarn 1 recipe:
   https://github.com/actions/cache/blob/main/examples.md#node---yarn
+  Pull requests restore without saving, as in the setup-go action.
 
 inputs:
   node-version:
@@ -15,7 +16,7 @@ inputs:
 outputs:
   cache-hit:
     description: Whether the exact key was restored.
-    value: ${{ steps.cache.outputs.cache-hit }}
+    value: ${{ steps.save.outputs.cache-hit || steps.restore.outputs.cache-hit }}
 
 runs:
   using: composite
@@ -26,10 +27,17 @@ runs:
     - id: yarn
       shell: bash
       run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
-    - id: cache
-      uses: ./.github/actions/cache-on-push
+    - id: save
+      if: inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.yarn.outputs.dir }}
         key: ${{ runner.os }}-yarn-${{ hashFiles('ui/yarn.lock') }}
         restore-keys: ${{ runner.os }}-yarn-
-        save: ${{ inputs.save }}
+    - id: restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.yarn.outputs.dir }}
+        key: ${{ runner.os }}-yarn-${{ hashFiles('ui/yarn.lock') }}
+        restore-keys: ${{ runner.os }}-yarn-
