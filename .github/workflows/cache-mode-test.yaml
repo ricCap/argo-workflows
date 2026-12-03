@@ -1,0 +1,27 @@
+name: cache-mode expression test
+on:
+  push:
+    branches: [test/cache-mode-expression]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+cache-mode: ${{ github.event_name == 'push' && 'write' || 'read' }}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "event=${{ github.event_name }}"
+          mkdir -p probe && date > probe/stamp
+      - name: Show the cache mode the runner applied
+        uses: actions/github-script@v7
+        with:
+          script: core.info(`ACTIONS_CACHE_MODE=${process.env.ACTIONS_CACHE_MODE}`)
+      - uses: actions/cache@v4
+        with:
+          path: probe
+          key: cache-mode-probe-${{ github.event_name }}-${{ github.run_id }}
