@@ -38,10 +38,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false # restored, and saved on pushes only, by go-cache
+      - uses: ./.github/actions/go-cache
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
-      # This is mainly here so the dependencies get saved to the cache by "actions/setup-go"
+      # This is mainly here so the dependencies get saved to the cache by go-cache
       - name: Download go dependencies
         run: sh hack/retry-download.sh go mod download
       # Use the same make target both locally and on CI to make it easier to debug failures.

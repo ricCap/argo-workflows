@@ -1,0 +1,57 @@
+name: Go cache
+description: >-
+  Restore the Go module and build caches, and save them only on pushes. Pull
+  requests restore main's entry but never write their own: every go.sum change
+  in a pull request would otherwise add ~3.5 GB across the jobs, fill the
+  repository's 10 GB cache, and evict main's entries for everyone. Paths and key
+  follow actions/setup-go's restore-only recipe, so entries are interchangeable
+  with the ones `setup-go` writes with `cache: true`:
+  https://github.com/actions/setup-go/blob/main/docs/advanced-usage.md#restore-only-caches
+  The caller must run actions/setup-go with `cache: false` first.
+
+inputs:
+  save:
+    description: Save the cache after the job, as well as restoring it.
+    default: ${{ github.event_name == 'push' }}
+
+outputs:
+  cache-hit:
+    description: Whether the exact key was restored.
+    value: ${{ steps.save.outputs.cache-hit || steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - id: go
+      shell: bash
+      run: |
+        # setup-go's key: setup-go-<os>-<arch>-<ImageOS>-go-<version>-<hash of
+        # go.sum>. GitHub-hosted Linux runners set ImageOS, the CNCF runners
+        # don't, which keeps their caches apart.
+        arch=$(echo "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
+        suffix=""
+        if [ "$RUNNER_OS" = Linux ]; then suffix="${ImageOS:-}-"; fi
+        version=$(go env GOVERSION)
+        {
+          echo "modcache=$(go env GOMODCACHE)"
+          echo "buildcache=$(go env GOCACHE)"
+          echo "prefix=setup-go-${RUNNER_OS}-${arch}-${suffix}go-${version#go}-"
+        } >> "$GITHUB_OUTPUT"
+    - id: save
+      if: inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ steps.go.outputs.modcache }}
+          ${{ steps.go.outputs.buildcache }}
+        key: ${{ steps.go.outputs.prefix }}${{ hashFiles('go.sum') }}
+        restore-keys: ${{ steps.go.outputs.prefix }}
+    - id: restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ steps.go.outputs.modcache }}
+          ${{ steps.go.outputs.buildcache }}
+        key: ${{ steps.go.outputs.prefix }}${{ hashFiles('go.sum') }}
+        restore-keys: ${{ steps.go.outputs.prefix }}
