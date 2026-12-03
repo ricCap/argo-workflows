@@ -35,15 +35,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
-          cache: false # restored, and saved on pushes only, by go-cache
-      - uses: ./.github/actions/go-cache
+          # This job downloads modules but builds little, so its entry would be
+          # thin, and it finishes before the CI jobs that share its key: the
+          # first save of a key wins, so leave saving to them.
+          save: "false"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
-      # This is mainly here so the dependencies get saved to the cache by go-cache
       - name: Download go dependencies
         run: sh hack/retry-download.sh go mod download
       # Use the same make target both locally and on CI to make it easier to debug failures.

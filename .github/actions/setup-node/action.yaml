@@ -1,0 +1,35 @@
+name: Set up Node
+description: >-
+  actions/setup-node, with the yarn cache for ui/yarn.lock saved only on pushes
+  (see cache-on-push). Path and key follow actions/cache's Yarn 1 recipe:
+  https://github.com/actions/cache/blob/main/examples.md#node---yarn
+
+inputs:
+  node-version:
+    description: The Node.js version, as for actions/setup-node.
+    required: true
+  save:
+    description: Save the cache after the job, as well as restoring it.
+    default: ${{ github.event_name == 'push' }}
+
+outputs:
+  cache-hit:
+    description: Whether the exact key was restored.
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ inputs.node-version }}
+    - id: yarn
+      shell: bash
+      run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: ./.github/actions/cache-on-push
+      with:
+        path: ${{ steps.yarn.outputs.dir }}
+        key: ${{ runner.os }}-yarn-${{ hashFiles('ui/yarn.lock') }}
+        restore-keys: ${{ runner.os }}-yarn-
+        save: ${{ inputs.save }}

@@ -1,8 +1,11 @@
 name: Test cache actions
 
-# Checks that the go-cache and yarn-cache actions save on one job and restore
-# on the next, fall back to an older entry through restore-keys, and write
-# entries that actions/setup-go reads. Runs only when they change.
+# Checks the setup-go, setup-node and cache-on-push actions: a save in one job
+# is restored exactly by the next, a changed dependency file falls back to the
+# previous entry, actions/setup-go reads the entries ours write, and by default
+# only pushes save. Every job appends the run ID to go.mod or ui/yarn.lock, so
+# the run saves and restores its own entries, never the real ones, and the last
+# job deletes them. Runs only when those actions or this workflow change.
 on:
   push:
     branches:
@@ -10,16 +13,18 @@ on:
       - "main"
       - "release-*"
     paths:
-      - .github/actions/go-cache/**
-      - .github/actions/yarn-cache/**
+      - .github/actions/cache-on-push/**
+      - .github/actions/setup-go/**
+      - .github/actions/setup-node/**
       - .github/workflows/test-cache-actions.yaml
   pull_request:
     branches:
       - "main"
       - "release-*"
     paths:
-      - .github/actions/go-cache/**
-      - .github/actions/yarn-cache/**
+      - .github/actions/cache-on-push/**
+      - .github/actions/setup-go/**
+      - .github/actions/setup-node/**
       - .github/workflows/test-cache-actions.yaml
 
 concurrency:
@@ -32,6 +37,8 @@ permissions:
 env:
   # a workaround to disable harden runner
   STEP_SECURITY_HARDEN_RUNNER: ${{ vars.disable_harden_runner }}
+  GO_SALT: "// cache test ${{ github.run_id }}"
+  YARN_SALT: "# cache test ${{ github.run_id }}"
 
 jobs:
   go-save:
@@ -46,19 +53,17 @@ jobs:
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - id: cache
-        uses: ./.github/actions/go-cache
+      - shell: bash
+        run: echo "$GO_SALT" >> go.mod
+      - uses: ./.github/actions/setup-go
         with:
           save: "true"
-      - name: Fill the caches
+      - name: Mark the entry as this run's
         shell: bash
         run: |
-          go mod download
-          go build ./util/logging/...
+          mkdir -p "$(go env GOMODCACHE)" "$(go env GOCACHE)"
+          echo "$GITHUB_RUN_ID" > "$(go env GOMODCACHE)/cache-test-marker"
+          echo "$GITHUB_RUN_ID" > "$(go env GOCACHE)/cache-test-marker"
 
   go-restore:
     needs: go-save
@@ -73,20 +78,18 @@ jobs:
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - id: cache
-        uses: ./.github/actions/go-cache
+      - shell: bash
+        run: echo "$GO_SALT" >> go.mod
+      - id: setup
+        uses: ./.github/actions/setup-go
         with:
           save: "false"
       - name: The save job's entry is restored exactly
         shell: bash
         run: |
-          test "${{ steps.cache.outputs.cache-hit }}" = true
-          test -d "$(go env GOMODCACHE)/cache/download"
-          test -n "$(ls -A "$(go env GOCACHE)")"
+          test "${{ steps.setup.outputs.cache-hit }}" = true
+          test "$(cat "$(go env GOMODCACHE)/cache-test-marker")" = "$GITHUB_RUN_ID"
+          test "$(cat "$(go env GOCACHE)/cache-test-marker")" = "$GITHUB_RUN_ID"
 
   go-restore-fallback:
     needs: go-save
@@ -98,61 +101,18 @@ jobs:
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Change go.mod, as a dependency-bump pull request would
-        run: echo >> go.mod
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - id: cache
-        uses: ./.github/actions/go-cache
+      - name: Change go.mod again, as a dependency-bump pull request would
+        run: |
+          echo "$GO_SALT" >> go.mod
+          echo "// fallback" >> go.mod
+      - id: setup
+        uses: ./.github/actions/setup-go
         with:
           save: "false"
-      - name: The previous entry is restored through restore-keys
+      - name: The save job's entry, the newest, is restored through restore-keys
         run: |
-          test "${{ steps.cache.outputs.cache-hit }}" = false
-          test -d "$(go env GOMODCACHE)/cache/download"
-
-  yarn-save:
-    runs-on: ubuntu-26.04
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        if: ${{ vars.disable_harden_runner != 'true' }}
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-      - id: cache
-        uses: ./.github/actions/yarn-cache
-        with:
-          save: "true"
-      - name: Fill the cache
-        run: yarn --cwd ui install --frozen-lockfile --ignore-scripts
-
-  yarn-restore:
-    needs: yarn-save
-    runs-on: ubuntu-26.04
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        if: ${{ vars.disable_harden_runner != 'true' }}
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-      - id: cache
-        uses: ./.github/actions/yarn-cache
-        with:
-          save: "false"
-      - name: The save job's entry is restored exactly
-        run: |
-          test "${{ steps.cache.outputs.cache-hit }}" = true
-          test -n "$(ls -A "$(yarn cache dir)")"
+          test "${{ steps.setup.outputs.cache-hit }}" = false
+          test "$(cat "$(go env GOMODCACHE)/cache-test-marker")" = "$GITHUB_RUN_ID"
 
   setup-go-reads-our-entry:
     needs: go-save
@@ -164,10 +124,149 @@ jobs:
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: echo "$GO_SALT" >> go.mod
       - id: setup
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: setup-go restores the entry go-cache saved
-        run: test "${{ steps.setup.outputs.cache-hit }}" = true
+      - name: setup-go restores the entry our setup-go saved
+        run: |
+          test "${{ steps.setup.outputs.cache-hit }}" = true
+          test "$(cat "$(go env GOMODCACHE)/cache-test-marker")" = "$GITHUB_RUN_ID"
+
+  go-save-default:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          echo "$GO_SALT" >> go.mod
+          echo "// default" >> go.mod
+      - uses: ./.github/actions/setup-go
+      - run: mkdir -p "$(go env GOMODCACHE)" && echo "$GITHUB_RUN_ID" > "$(go env GOMODCACHE)/cache-test-marker"
+
+  go-save-default-follows-event:
+    needs: go-save-default
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          echo "$GO_SALT" >> go.mod
+          echo "// default" >> go.mod
+      - name: Pushes save by default, pull requests don't
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HASH: ${{ hashFiles('go.mod') }}
+        run: |
+          saved=$(gh cache list --ref "$GITHUB_REF" --limit 100 --json key --jq "[.[] | select(.key | endswith(\"-$HASH\"))] | length")
+          echo "entries for this run's key: $saved"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then test "$saved" = 1; else test "$saved" = 0; fi
+
+  yarn-save:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: echo "$YARN_SALT" >> ui/yarn.lock
+      - uses: ./.github/actions/setup-node
+        with:
+          node-version: "24"
+          save: "true"
+      - name: Mark the entry as this run's
+        run: mkdir -p "$(yarn cache dir)" && echo "$GITHUB_RUN_ID" > "$(yarn cache dir)/cache-test-marker"
+
+  yarn-restore:
+    needs: yarn-save
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: echo "$YARN_SALT" >> ui/yarn.lock
+      - id: setup
+        uses: ./.github/actions/setup-node
+        with:
+          node-version: "24"
+          save: "false"
+      - name: The save job's entry is restored exactly
+        run: |
+          test "${{ steps.setup.outputs.cache-hit }}" = true
+          test "$(cat "$(yarn cache dir)/cache-test-marker")" = "$GITHUB_RUN_ID"
+
+  # Delete this run's entries, so they don't count against the cache limit.
+  # Each OS hashes its own checkout, since line endings can differ. Pull
+  # requests from forks get a read-only token, so there the entries stay until
+  # GitHub evicts them.
+  cleanup:
+    if: always()
+    needs:
+      - go-restore
+      - go-restore-fallback
+      - setup-go-reads-our-entry
+      - go-save-default-follows-event
+      - yarn-restore
+    strategy:
+      matrix:
+        os: [ubuntu-26.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' && runner.os == 'Linux' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - shell: bash
+        run: |
+          echo "$GO_SALT" >> go.mod
+          echo "$YARN_SALT" >> ui/yarn.lock
+      - name: Delete the save jobs' entries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HASHES: ${{ hashFiles('go.mod') }}|${{ hashFiles('ui/yarn.lock') }}
+        run: |
+          gh cache list --ref "$GITHUB_REF" --limit 100 --json id,key \
+            --jq ".[] | select(.key | test(\"-($HASHES)$\")) | .id" |
+            while read -r id; do
+              gh cache delete "$id" || echo "::warning::Could not delete cache $id"
+            done
+      - shell: bash
+        run: echo "// default" >> go.mod
+      - name: Delete the default job's entry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HASHES: ${{ hashFiles('go.mod') }}
+        run: |
+          gh cache list --ref "$GITHUB_REF" --limit 100 --json id,key \
+            --jq ".[] | select(.key | test(\"-($HASHES)$\")) | .id" |
+            while read -r id; do
+              gh cache delete "$id" || echo "::warning::Could not delete cache $id"
+            done

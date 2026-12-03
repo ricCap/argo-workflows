@@ -1,0 +1,44 @@
+name: Cache on push
+description: >-
+  actions/cache that saves only on pushes. Pull requests restore their base
+  branch's entry (or main's) but never write their own: a pull request's entry
+  is usable only by that pull request, yet counts against the repository's
+  10 GB cache limit, so a few dependency bumps would evict main's entries for
+  everyone. Used by the setup-go and setup-node actions.
+
+inputs:
+  path:
+    description: The paths to cache, as for actions/cache.
+    required: true
+  key:
+    description: The key to restore and save, as for actions/cache.
+    required: true
+  restore-keys:
+    description: Prefixes to fall back to when the key misses, as for actions/cache.
+    required: true
+  save:
+    description: Save the cache after the job, as well as restoring it.
+    default: ${{ github.event_name == 'push' }}
+
+outputs:
+  cache-hit:
+    description: Whether the exact key was restored.
+    value: ${{ steps.save.outputs.cache-hit || steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - id: save
+      if: inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}
+    - id: restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}

@@ -1,0 +1,53 @@
+name: Set up Go
+description: >-
+  actions/setup-go for the version in go.mod, with its module and build caches
+  saved only on pushes (see cache-on-push). Paths and key follow setup-go's
+  restore-only recipe, so the entries are interchangeable with the ones
+  setup-go writes with `cache: true`:
+  https://github.com/actions/setup-go/blob/main/docs/advanced-usage.md#restore-only-caches
+
+inputs:
+  save:
+    description: Save the cache after the job, as well as restoring it.
+    default: ${{ github.event_name == 'push' }}
+
+outputs:
+  cache-hit:
+    description: Whether the exact key was restored.
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+        cache: false
+    - id: go
+      shell: bash
+      run: |
+        # setup-go's key: setup-go-<os>-<arch>-<ImageOS>-go-<version>-<hash of
+        # go.mod>. GitHub-hosted Linux runners set ImageOS, the CNCF runners
+        # don't, which keeps their caches apart.
+        arch=$(echo "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
+        suffix=""
+        if [ "$RUNNER_OS" = Linux ]; then suffix="${ImageOS:-}-"; fi
+        version=$(go env GOVERSION)
+        prefix="setup-go-${RUNNER_OS}-${arch}-${suffix}go-${version#go}-"
+        {
+          echo "path<<EOF"
+          go env GOMODCACHE
+          go env GOCACHE
+          echo "EOF"
+          echo "key=${prefix}${HASH}"
+          echo "restore-keys=${prefix}"
+        } >> "$GITHUB_OUTPUT"
+      env:
+        HASH: ${{ hashFiles('go.mod') }}
+    - id: cache
+      uses: ./.github/actions/cache-on-push
+      with:
+        path: ${{ steps.go.outputs.path }}
+        key: ${{ steps.go.outputs.key }}
+        restore-keys: ${{ steps.go.outputs.restore-keys }}
+        save: ${{ inputs.save }}

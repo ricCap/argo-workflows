@@ -164,11 +164,7 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false # restored, and saved on pushes only, by go-cache
-      - uses: ./.github/actions/go-cache
+      - uses: ./.github/actions/setup-go # cache written on pushes, read-only on PRs
       - run: make test STATIC_FILES=false COVERAGE_PROFILE=coverage.out
       - name: Upload test results
         if: ${{ always() }}
@@ -198,11 +194,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false # restored, and saved on pushes only, by go-cache
-      - uses: ./.github/actions/go-cache
+      - uses: ./.github/actions/setup-go # cache written on pushes, read-only on PRs
       # windows run does not use makefile target because it does a lot more than just testing and is not cross-platform compatible
       - run: if (!(Test-Path "ui/dist/app/index.html")) { New-Item -ItemType Directory -Force -Path "ui/dist/app" | Out-Null; New-Item -ItemType File -Path "ui/dist/app/placeholder" | Out-Null }; go test -p $env:GO_TEST_PARALLELISM -covermode=atomic -coverprofile='coverage.out' $(go list ./... | select-string -Pattern 'github.com/argoproj/argo-workflows/v4/workflow/controller' , 'github.com/argoproj/argo-workflows/v4/server' -NotMatch)
         env:
@@ -243,11 +235,7 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false # restored, and saved on pushes only, by go-cache
-      - uses: ./.github/actions/go-cache
+      - uses: ./.github/actions/setup-go # cache written on pushes, read-only on PRs
       - name: Build k3d and Tilt once
         # The whole e2e matrix shares these binaries via the artifact below, so
         # we hit the k3d module proxy and the Tilt release CDN once each — not in
@@ -390,11 +378,7 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false # restored, and saved on pushes only, by go-cache
-      - uses: ./.github/actions/go-cache
+      - uses: ./.github/actions/setup-go # cache written on pushes, read-only on PRs
       - name: Install Java for the SDK
         if: ${{matrix.test == 'test-java-sdk'}}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -520,11 +504,7 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false # restored, and saved on pushes only, by go-cache
-      - uses: ./.github/actions/go-cache
+      - uses: ./.github/actions/setup-go # cache written on pushes, read-only on PRs
       - name: Install protoc
         run: |
           set -eux -o pipefail
@@ -562,11 +542,7 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false # restored, and saved on pushes only, by go-cache
-      - uses: ./.github/actions/go-cache
+      - uses: ./.github/actions/setup-go # cache written on pushes, read-only on PRs
       - run: make lint STATIC_FILES=false
       # if lint makes changes that are not in the PR, fail the build
       - name: Check if lint made changes not present in the PR
@@ -593,10 +569,9 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: ./.github/actions/setup-node # cache written on pushes, read-only on PRs
         with:
           node-version: "24" # change in all GH Workflows
-      - uses: ./.github/actions/yarn-cache
       - run: sh hack/retry-download.sh yarn --cwd ui install
       - run: yarn --cwd ui build
       - run: yarn --cwd ui test --coverage --coverageReporters=lcovonly
@@ -652,15 +627,10 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false # restored, and saved on pushes only, by go-cache
-      - uses: ./.github/actions/go-cache
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: ./.github/actions/setup-go # cache written on pushes, read-only on PRs
+      - uses: ./.github/actions/setup-node # cache written on pushes, read-only on PRs
         with:
           node-version: "24" # change in all GH Workflows
-      - uses: ./.github/actions/yarn-cache
       - name: Set up k3d cluster and E2E tooling
         uses: ./.github/actions/e2e-cluster-up
       - name: Install UI dependencies and Playwright browser
