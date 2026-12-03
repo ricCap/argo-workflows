@@ -8,11 +8,10 @@ on:
 permissions:
   contents: read
 
-cache-mode: ${{ github.event_name == 'push' && 'write' || 'read' }}
-
 jobs:
   probe:
     runs-on: ubuntu-latest
+    cache-mode: ${{ github.event_name == 'push' && 'write' || 'read' }}
     steps:
       - run: |
           echo "event=${{ github.event_name }}"
