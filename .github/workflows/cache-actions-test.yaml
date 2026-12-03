@@ -1,0 +1,102 @@
+name: Cache actions test
+on:
+  push:
+    branches: [test/cache-actions]
+
+permissions:
+  contents: read
+
+jobs:
+  go-save:
+    strategy:
+      matrix:
+        os: [ubuntu-26.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: cache
+        uses: ./.github/actions/go-cache
+        with:
+          save: "true"
+      - run: echo "cache-hit=${{ steps.cache.outputs.cache-hit }}"
+      - shell: bash
+        run: |
+          go mod download
+          go build ./util/logging/...
+
+  go-restore:
+    needs: go-save
+    strategy:
+      matrix:
+        os: [ubuntu-26.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: cache
+        uses: ./.github/actions/go-cache
+        with:
+          save: "false"
+      - name: The save job's entry is restored exactly
+        shell: bash
+        run: |
+          test "${{ steps.cache.outputs.cache-hit }}" = true
+          test -d "$(go env GOMODCACHE)/cache/download"
+          test -n "$(ls -A "$(go env GOCACHE)")"
+
+  go-restore-fallback:
+    needs: go-save
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Change go.sum, as a dependency-bump pull request would
+        run: echo >> go.sum
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: cache
+        uses: ./.github/actions/go-cache
+        with:
+          save: "false"
+      - name: The previous entry is restored through restore-keys
+        run: |
+          test "${{ steps.cache.outputs.cache-hit }}" = false
+          test -d "$(go env GOMODCACHE)/cache/download"
+
+  yarn-save:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - id: cache
+        uses: ./.github/actions/yarn-cache
+        with:
+          save: "true"
+      - run: yarn --cwd ui install --frozen-lockfile --ignore-scripts
+
+  yarn-restore:
+    needs: yarn-save
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - id: cache
+        uses: ./.github/actions/yarn-cache
+        with:
+          save: "false"
+      - name: The save job's entry is restored exactly
+        run: |
+          test "${{ steps.cache.outputs.cache-hit }}" = true
+          test -n "$(ls -A "$(yarn cache dir)")"
