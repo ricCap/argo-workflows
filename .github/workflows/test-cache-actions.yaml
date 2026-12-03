@@ -1,4 +1,4 @@
-name: Cache actions
+name: Test cache actions
 
 # Checks that the go-cache and yarn-cache actions save on one job and restore
 # on the next, fall back to an older entry through restore-keys, and write
@@ -12,7 +12,7 @@ on:
     paths:
       - .github/actions/go-cache/**
       - .github/actions/yarn-cache/**
-      - .github/workflows/cache-actions.yaml
+      - .github/workflows/test-cache-actions.yaml
   pull_request:
     branches:
       - "main"
@@ -20,7 +20,7 @@ on:
     paths:
       - .github/actions/go-cache/**
       - .github/actions/yarn-cache/**
-      - .github/workflows/cache-actions.yaml
+      - .github/workflows/test-cache-actions.yaml
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
