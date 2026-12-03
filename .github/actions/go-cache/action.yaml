@@ -1,7 +1,7 @@
 name: Go cache
 description: >-
   Restore the Go module and build caches, and save them only on pushes. Pull
-  requests restore main's entry but never write their own: every go.sum change
+  requests restore main's entry but never write their own: every go.mod change
   in a pull request would otherwise add ~3.5 GB across the jobs, fill the
   repository's 10 GB cache, and evict main's entries for everyone. Paths and key
   follow actions/setup-go's restore-only recipe, so entries are interchangeable
