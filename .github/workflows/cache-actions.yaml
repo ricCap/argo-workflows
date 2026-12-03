@@ -1,10 +1,37 @@
-name: Cache actions test
+name: Cache actions
+
+# Checks that the go-cache and yarn-cache actions save on one job and restore
+# on the next, fall back to an older entry through restore-keys, and write
+# entries that actions/setup-go reads. Runs only when they change.
 on:
   push:
-    branches: [test/cache-actions]
+    branches:
+      - "test/cache-actions" # throwaway: run on the fork
+      - "main"
+      - "release-*"
+    paths:
+      - .github/actions/go-cache/**
+      - .github/actions/yarn-cache/**
+      - .github/workflows/cache-actions.yaml
+  pull_request:
+    branches:
+      - "main"
+      - "release-*"
+    paths:
+      - .github/actions/go-cache/**
+      - .github/actions/yarn-cache/**
+      - .github/workflows/cache-actions.yaml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
+
+env:
+  # a workaround to disable harden runner
+  STEP_SECURITY_HARDEN_RUNNER: ${{ vars.disable_harden_runner }}
 
 jobs:
   go-save:
@@ -13,6 +40,11 @@ jobs:
         os: [ubuntu-26.04, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' && runner.os == 'Linux' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -22,8 +54,8 @@ jobs:
         uses: ./.github/actions/go-cache
         with:
           save: "true"
-      - run: echo "cache-hit=${{ steps.cache.outputs.cache-hit }}"
-      - shell: bash
+      - name: Fill the caches
+        shell: bash
         run: |
           go mod download
           go build ./util/logging/...
@@ -35,6 +67,11 @@ jobs:
         os: [ubuntu-26.04, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' && runner.os == 'Linux' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -55,6 +92,11 @@ jobs:
     needs: go-save
     runs-on: ubuntu-26.04
     steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Change go.mod, as a dependency-bump pull request would
         run: echo >> go.mod
@@ -74,6 +116,11 @@ jobs:
   yarn-save:
     runs-on: ubuntu-26.04
     steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -82,12 +129,18 @@ jobs:
         uses: ./.github/actions/yarn-cache
         with:
           save: "true"
-      - run: yarn --cwd ui install --frozen-lockfile --ignore-scripts
+      - name: Fill the cache
+        run: yarn --cwd ui install --frozen-lockfile --ignore-scripts
 
   yarn-restore:
     needs: yarn-save
     runs-on: ubuntu-26.04
     steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -105,6 +158,11 @@ jobs:
     needs: go-save
     runs-on: ubuntu-26.04
     steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: setup
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
