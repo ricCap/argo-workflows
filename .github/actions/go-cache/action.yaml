@@ -26,7 +26,7 @@ runs:
       shell: bash
       run: |
         # setup-go's key: setup-go-<os>-<arch>-<ImageOS>-go-<version>-<hash of
-        # go.sum>. GitHub-hosted Linux runners set ImageOS, the CNCF runners
+        # go.mod>. GitHub-hosted Linux runners set ImageOS, the CNCF runners
         # don't, which keeps their caches apart.
         arch=$(echo "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
         suffix=""
@@ -44,7 +44,7 @@ runs:
         path: |
           ${{ steps.go.outputs.modcache }}
           ${{ steps.go.outputs.buildcache }}
-        key: ${{ steps.go.outputs.prefix }}${{ hashFiles('go.sum') }}
+        key: ${{ steps.go.outputs.prefix }}${{ hashFiles('go.mod') }}
         restore-keys: ${{ steps.go.outputs.prefix }}
     - id: restore
       if: inputs.save != 'true'
@@ -53,5 +53,5 @@ runs:
         path: |
           ${{ steps.go.outputs.modcache }}
           ${{ steps.go.outputs.buildcache }}
-        key: ${{ steps.go.outputs.prefix }}${{ hashFiles('go.sum') }}
+        key: ${{ steps.go.outputs.prefix }}${{ hashFiles('go.mod') }}
         restore-keys: ${{ steps.go.outputs.prefix }}

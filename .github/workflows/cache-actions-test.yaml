@@ -56,8 +56,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Change go.sum, as a dependency-bump pull request would
-        run: echo >> go.sum
+      - name: Change go.mod, as a dependency-bump pull request would
+        run: echo >> go.mod
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -100,3 +100,16 @@ jobs:
         run: |
           test "${{ steps.cache.outputs.cache-hit }}" = true
           test -n "$(ls -A "$(yarn cache dir)")"
+
+  setup-go-reads-our-entry:
+    needs: go-save
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: setup
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: setup-go restores the entry go-cache saved
+        run: test "${{ steps.setup.outputs.cache-hit }}" = true
