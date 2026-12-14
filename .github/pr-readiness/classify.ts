@@ -103,9 +103,11 @@ export function decide({ signals, templateVerdict, engaged, hasContributorReport
   return { variant, shouldComment, blocking, failing, templateBlocking };
 }
 
-// OWNERS is a small YAML subset: three keys, each a list of logins.
-export function parseOwners(yamlText: string): string[] {
-  const sections = new Set(['owners', 'approvers', 'reviewers']);
+// OWNERS is a small YAML subset: three keys, each a list of logins. By
+// default every section is read; pass `only` to read some of them (the PR
+// status job wants owners and approvers alone).
+export function parseOwners(yamlText: string, only: ReadonlyArray<string> = ['owners', 'approvers', 'reviewers']): string[] {
+  const sections = new Set(only);
   const logins: string[] = [];
   let current: string | null = null;
   for (const line of yamlText.split('\n')) {

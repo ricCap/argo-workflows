@@ -1,0 +1,56 @@
+name: Reopen inactive PR
+
+# Lets the author of a PR that stale.yaml closed for inactivity reopen it by
+# commenting exactly "/reopen". GitHub only lets people without write access
+# reopen a PR they closed themselves, so without this a contributor cannot
+# act on the close message's invitation to reopen.
+#
+# Only PRs that stale.yaml closed (labelled solution/inactive) and only their
+# author. Never checks out code; the comment body is compared, not run.
+
+# DISABLED until the maintainers agree on the rules and label names. To
+# enable, replace `workflow_call` with the commented trigger below.
+# `workflow_call` is only a placeholder that keeps this file a valid
+# workflow: nothing in this repository calls it, so it never runs.
+on:
+  workflow_call:
+  # issue_comment:
+  #   types: [created]
+
+permissions: {} # default deny; the job grants the minimum it needs
+
+env:
+  # a workaround to disable harden runner
+  STEP_SECURITY_HARDEN_RUNNER: ${{ vars.disable_harden_runner }}
+
+jobs:
+  reopen:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'closed' &&
+      github.event.comment.body == '/reopen' &&
+      github.event.comment.user.login == github.event.issue.user.login &&
+      contains(github.event.issue.labels.*.name, 'solution/inactive')
+    permissions:
+      pull-requests: write # reopen the PR and remove the inactivity labels
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Reopen the PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh pr reopen "$PR_NUMBER" --repo "$REPO"
+          # The daily PR status job re-adds problem/inactive if the PR is
+          # still waiting on its author, which restarts stale.yaml's count.
+          # A label that is not on the PR answers 404; that is fine.
+          for label in solution/inactive problem/stale problem/inactive; do
+            gh api --method DELETE "repos/$REPO/issues/$PR_NUMBER/labels/${label//\//%2F}" --silent || true
+          done
