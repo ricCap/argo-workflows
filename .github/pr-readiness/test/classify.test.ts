@@ -178,6 +178,10 @@ test('parseOwners extracts all three lists', () => {
   assert.deepEqual(parseOwners(ownersYaml), ['joibel', 'alexec', 'blkperl']);
 });
 
+test('parseOwners reads only the requested lists', () => {
+  assert.deepEqual(parseOwners(ownersYaml, ['owners', 'approvers']), ['joibel', 'alexec']);
+});
+
 test('isExemptAuthor: OWNERS members, bots and Bot-type users are exempt (case-insensitive)', () => {
   assert.equal(isExemptAuthor({ login: 'Joibel', type: 'User' }, ownersYaml), true);
   assert.equal(isExemptAuthor({ login: 'blkperl', type: 'User' }, ownersYaml), true);

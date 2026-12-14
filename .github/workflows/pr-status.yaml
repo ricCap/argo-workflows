@@ -1,0 +1,60 @@
+name: PR Status
+
+# Daily job: labels open PRs that have waited on their author for 14 days
+# with problem/inactive (stale.yaml then marks them stale after 14 more quiet
+# days and closes them 14 days after that) and rewrites the pinned "PR Status Report" issue.
+# The logic is the local composite action .github/actions/pr-status/; see
+# its README.md for the rules, security model and tuning.
+#
+# Security: this runs with write permissions from the default branch's
+# workflow definition. It must NEVER check out or execute PR-head code, and
+# PR-controlled strings (titles, labels, logins) are only handled as data.
+
+# DISABLED until the maintainers agree on the rules and label names. To
+# enable, replace `workflow_call` with the commented triggers below.
+# `workflow_call` is only a placeholder that keeps this file a valid
+# workflow: nothing in this repository calls it, so it never runs.
+on:
+  workflow_call:
+  # schedule:
+  #   - cron: '0 3 * * *' # daily at 03:00 UTC, after stale.yaml's 02:00 run
+  # workflow_dispatch:
+
+permissions: {} # default deny; the job grants the minimum it needs
+
+concurrency:
+  group: pr-status
+  cancel-in-progress: false
+
+env:
+  # a workaround to disable harden runner
+  STEP_SECURITY_HARDEN_RUNNER: ${{ vars.disable_harden_runner }}
+
+jobs:
+  status:
+    name: Label inactive PRs and update the status issue
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read # checkout of the default branch (scripts, OWNERS, check config)
+      pull-requests: write # add and remove problem/inactive
+      issues: write # create and edit the status issue
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # Default branch only, never a PR head: the action and the files it
+      # reads (OWNERS, checks.config.json) come from this checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+
+      - name: Label PRs and update the status issue
+        uses: ./.github/actions/pr-status
+        with:
+          # "true" writes the label changes and the issue body to the job
+          # summary instead of labelling PRs and editing the issue.
+          dry-run: "false"

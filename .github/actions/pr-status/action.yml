@@ -1,0 +1,35 @@
+name: PR status
+description: >-
+  Labels open pull requests that are waiting on their author with
+  problem/inactive, so stale.yaml can close them, and rewrites the
+  "PR Status Report" issue. See README.md in this directory.
+
+# Composite on purpose: the logic is the zero-dependency TypeScript next to
+# this file, run by actions/github-script through Node's type stripping, so
+# there is no bundle to build or commit. The caller must check out the
+# default branch first: the action reads OWNERS and the readiness bot's
+# checks.config.json from the workspace.
+
+inputs:
+  github-token:
+    description: Token with pull-requests:write (labels) and issues:write (the status issue).
+    default: ${{ github.token }}
+  dry-run:
+    description: >-
+      "true" writes the label changes and the issue body to the job summary
+      instead of labelling PRs and editing the issue.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Label PRs and update the status issue
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const { run } = require(`${process.env.ACTION_PATH}/main.ts`);
+          await run({ github, context, core });

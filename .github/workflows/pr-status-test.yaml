@@ -1,0 +1,45 @@
+name: PR Status Tests
+
+# Unprivileged CI for the PR status job's own code: type-check and unit test
+# the TypeScript under .github/actions/pr-status/. It imports the readiness bot's
+# check classification, so it also runs when that code changes. The job runs
+# the .ts directly via Node's type stripping (actions/github-script on
+# node24); this is what actually *checks* the types.
+
+on:
+  pull_request:
+    paths:
+      - .github/actions/pr-status/**
+      - .github/pr-readiness/**
+      - .github/workflows/pr-status-test.yaml
+
+permissions:
+  contents: read
+
+env:
+  # a workaround to disable harden runner
+  STEP_SECURITY_HARDEN_RUNNER: ${{ vars.disable_harden_runner }}
+
+jobs:
+  test:
+    name: Type-check and unit test
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: .github/actions/pr-status
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        if: ${{ vars.disable_harden_runner != 'true' }}
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: .github/actions/pr-status/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
