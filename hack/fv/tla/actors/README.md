@@ -13,7 +13,7 @@ The models prove their properties for a few workflows and workers, not for the G
 | # | Guarantee | Result |
 |---|---|---|
 | P1 | With actors off, nothing changes | Holds for the operation of a workflow. Three fixes unrelated to actors change behaviour, and so does one RBAC rule (below). |
-| P2 | Actors on and broken, or misconfigured: running workflows without actors are not affected | Holds when Agent Substrate is slow, hangs or is down, and when the configuration parses but is invalid. **Fails for a wrong key or type under `actors`**: the controller exits. |
+| P2 | Actors on and broken, or with a setting that parses but can't be used: running workflows without actors are not affected | Holds. Out of scope: a setting that does not parse (a wrong key or type under `actors`), which stops the controller, as for any other key (finding 1). P2 first said "or misconfigured", which that case broke, and was reworded after this check. |
 | P3 | Actors can be turned off again | Holds: running actor steps end with an error, and workflows complete. **A finished workflow with no actor left still keeps its finalizer.** A rollback to a version without actors has two traps (below). |
 | P4 | Safe to release before the whole feature is merged | As P1 for the whole branch. Not checked for a part of it: run `TestFVDifferential` on each PR. |
 
@@ -26,8 +26,8 @@ TLC, one worker, 2026-12-17.
 | `GoPool`, `GoPoolOneWorker` | pass | 7,625,035, 6,030,691 | `TestActorCallsDoNotHoldWorkflowWorkers` (on the branch) |
 | `PoolInlineCalls`, `PoolStopDropsCalls` | fail: wrong on purpose | 11,028, 348 | |
 | `OnOffInvalid` | pass | 3,289 | `TestFVActorsOffWhileRunning` passes |
-| `Typo`, `TypoPod` | fail `ControllerCanRun`, `PodCompletes` | 4, 1,659 | `TestFVActorsConfigTypoStopsController` fails |
-| `TypoIsolated` | pass, with the fix | 5,500 | |
+| `Typo`, `TypoPod` | fail `ControllerCanRun`, `PodCompletes`, by design: out of the scope of P2 | 4, 1,659 | `TestFVActorsConfigTypoStopsController` fails |
+| `TypoIsolated` | pass, with `actors` parsed on its own, which was not adopted | 5,500 | |
 | `OffNothingLeft` | fail `EmptyWorkflowReleased` | 1,251 | `TestFVActorsOffNothingLeft` fails |
 | `OffNothingLeftFixed` | pass, with the fix | 1,287 | |
 | `OffDelete` | fail `DeletedGoes`, by design: the annotation is the way out | 2,214 | `TestFVActorsOffWhileRunning` |
@@ -36,7 +36,7 @@ TLC, one worker, 2026-12-17.
 
 ### Findings
 
-1. **A wrong key or type under `actors` exits the controller**, on a reload and at every start after it, so no workflow is reconciled. `yaml.UnmarshalStrict` reads the whole ConfigMap (`config/controller.go:55`), and a parse error is fatal (`workflow/controller/controller.go:911-914`). Any other key does the same on `main`. Fix: parse `actors` on its own, and treat an error in it as an invalid actors configuration, which `configureActors` already handles.
+1. **A wrong key or type under `actors` exits the controller**, on a reload and at every start after it, so no workflow is reconciled. `yaml.UnmarshalStrict` reads the whole ConfigMap (`config/controller.go:55`), and a parse error is fatal (`workflow/controller/controller.go:911-914`). Kept by design: any other key does the same on `main`, on purpose since [argoproj/argo-workflows#8295](https://github.com/argoproj/argo-workflows/pull/8295), and `docs/actor-template.md` documents it (lines 31-32 at b63f4e976). `TypoIsolated` shows the alternative: parse `actors` on its own, and treat an error in it as an invalid actors configuration.
 2. **With actors off, a finished workflow keeps the finalizer though no actor is left.** `finishWorkflowActors` looks for a runtime (`actor_cleanup.go:55`) before it looks at what is left to delete (`:67`). Such a workflow can't be deleted until someone annotates it. Fix: release the finalizer first when `undeletedActorNames` is empty.
 3. **A panic in the actor runtime driver ends the controller.** The pool's goroutines don't recover (`actorcalls/pool.go:98`), while an operation does (`operator.go:281`). I know of no such panic; `TestFVActorsPoolPanic` makes one.
 4. **Rolling back to a version without actors.** The old version refuses the ConfigMap while `actors` is set, and never reconciles a finished workflow that only has the actors finalizer. So before a rollback: remove `actors`, and let or make every workflow lose the finalizer (`actors-abandon`).
