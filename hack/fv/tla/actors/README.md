@@ -2,20 +2,22 @@
 
 | Model | Code | Question |
 |---|---|---|
-| `ActorPool.tla` | `cuts-absorb-v2` at b63f4e976 | Can Agent Substrate, or a configuration reload, make a workflow without actor steps wait? |
-| `ActorLifecycle.tla` | `cuts-absorb-v2` at b63f4e976 | Can actors be turned on, misconfigured and turned off without breaking other workflows or leaving some behind? |
+| `ActorPool.tla` | `cuts-absorb-v2` at 5d47dc4f7 | Can Agent Substrate, or a configuration reload, make a workflow without actor steps wait? |
+| `ActorLifecycle.tla` | `cuts-absorb-v2` at 5d47dc4f7 | Can actors be turned on, misconfigured and turned off without breaking other workflows or leaving some behind? |
 | `ActorIsolation.tla` | `cuts-absorb` at 5cf6a090a, replaced since | The design before the actor pool, which this model showed to be wrong. See [the last part](#the-design-before-the-pool). |
 
 The models prove their properties for a few workflows and workers, not for the Go code. `gotests/` ties them to it: each counterexample has a test on the real controller, and `TestFVDifferential` compares the base and the branch directly.
 
-## Guarantees checked at b63f4e976 (2026-12-17)
+## Guarantees checked at 5d47dc4f7 (2026-12-17)
 
 | # | Guarantee | Result |
 |---|---|---|
-| P1 | With actors off, nothing changes | Holds for the operation of a workflow. Three fixes unrelated to actors change behaviour, and so does one RBAC rule (below). |
-| P2 | Actors on and broken, or with a setting that parses but can't be used: running workflows without actors are not affected | Holds. Out of scope: a setting that does not parse (a wrong key or type under `actors`), which stops the controller, as for any other key (finding 1). P2 first said "or misconfigured", which that case broke, and was reworded after this check. |
-| P3 | Actors can be turned off again | Holds: running actor steps end with an error, and workflows complete. **A finished workflow with no actor left still keeps its finalizer.** A rollback to a version without actors has two traps (below). |
+| P1 | With actors off, nothing changes | Holds for the operation of a workflow. Two fixes unrelated to actors change behaviour, and so does one RBAC rule (below). |
+| P2 | Actors on and broken, or with a setting that parses but can't be used: running workflows without actors are not affected | Holds. Out of scope: a setting that does not parse (a wrong key or type under `actors`), which stops the controller, as for any other key (finding 1). P2 first said "or misconfigured", which that case broke, and was reworded after the first check. |
+| P3 | Actors can be turned off again | Holds: running actor steps end with an error, workflows complete, and a finished workflow with no actor left loses its finalizer. One with an actor left keeps it until it is annotated, by design. A rollback to a version without actors takes two steps first (finding 4). |
 | P4 | Safe to release before the whole feature is merged | As P1 for the whole branch. Not checked for a part of it: run `TestFVDifferential` on each PR. |
+
+The first check, at b63f4e976, found findings 2 and 3, which the branch has fixed since.
 
 ## Results
 
@@ -24,27 +26,32 @@ TLC, one worker, 2026-12-17.
 | Config | Expected and found | States generated | Go test |
 |---|---|---|---|
 | `GoPool`, `GoPoolOneWorker` | pass | 7,625,035, 6,030,691 | `TestActorCallsDoNotHoldWorkflowWorkers` (on the branch) |
+| `PoolPanic` | pass | 5,038,422 | `TestFVActorsPanicInStart`, `TestFVActorsPanicInDelete` |
+| `PoolPanicFatal` | fail `ControllerUp`: the code at b63f4e976 | 395 | `TestFVActorsPanicInStart` fails without the fix |
 | `PoolInlineCalls`, `PoolStopDropsCalls` | fail: wrong on purpose | 11,028, 348 | |
-| `OnOffInvalid` | pass | 3,289 | `TestFVActorsOffWhileRunning` passes |
-| `Typo`, `TypoPod` | fail `ControllerCanRun`, `PodCompletes`, by design: out of the scope of P2 | 4, 1,659 | `TestFVActorsConfigTypoStopsController` fails |
-| `TypoIsolated` | pass, with `actors` parsed on its own, which was not adopted | 5,500 | |
-| `OffNothingLeft` | fail `EmptyWorkflowReleased` | 1,251 | `TestFVActorsOffNothingLeft` fails |
-| `OffNothingLeftFixed` | pass, with the fix | 1,287 | |
-| `OffDelete` | fail `DeletedGoes`, by design: the annotation is the way out | 2,214 | `TestFVActorsOffWhileRunning` |
+| `OnOffInvalid` | pass | 4,842 | `TestFVActorsOffWhileRunning` |
+| `OffNothingLeft` | pass | 4,842 | `TestFVActorsOffNothingLeft`, `TestFVActorsNeverForgotten` |
+| `OffNothingLeftKept` | fail `EmptyWorkflowReleased`: the code at b63f4e976 | 1,809 | `TestFVActorsOffNothingLeft` fails without the fix |
+| `ReleaseAlways` | fail `NoActorForgotten`: wrong on purpose | 560 | `TestFVActorsNeverForgotten` fails with the same mistake in the Go code |
+| `OffDelete` | fail `DeletedGoes`, by design: the annotation is the way out | 2,991 | `TestFVActorsOffWhileRunning` |
+| `Typo`, `TypoPod` | fail `ControllerCanRun`, `PodCompletes`, by design: out of the scope of P2 | 4, 2,415 | `TestFVActorsConfigTypoStopsController` |
+| `TypoIsolated` | pass, with `actors` parsed on its own, which was not adopted | 8,011 | |
 | `RollbackConfig` | fail `ControllerCanRun` | 8 | `TestFVRollbackWithActorsKey` fails on the base |
-| `RollbackFinalizer` | fail `DeletedGoes` | 3,677 | `TestFVRollbackFinalizer` fails on the base |
+| `RollbackFinalizer` | fail `DeletedGoes` | 5,166 | `TestFVRollbackFinalizer` fails on the base |
+
+Every Go test passes on the branch. The two of `fv_rollback_test` fail on the base, as they show what the older version does.
 
 ### Findings
 
-1. **A wrong key or type under `actors` exits the controller**, on a reload and at every start after it, so no workflow is reconciled. `yaml.UnmarshalStrict` reads the whole ConfigMap (`config/controller.go:55`), and a parse error is fatal (`workflow/controller/controller.go:911-914`). Kept by design: any other key does the same on `main`, on purpose since [argoproj/argo-workflows#8295](https://github.com/argoproj/argo-workflows/pull/8295), and `docs/actor-template.md` documents it (lines 31-32 at b63f4e976). `TypoIsolated` shows the alternative: parse `actors` on its own, and treat an error in it as an invalid actors configuration.
-2. **With actors off, a finished workflow keeps the finalizer though no actor is left.** `finishWorkflowActors` looks for a runtime (`actor_cleanup.go:55`) before it looks at what is left to delete (`:67`). Such a workflow can't be deleted until someone annotates it. Fix: release the finalizer first when `undeletedActorNames` is empty.
-3. **A panic in the actor runtime driver ends the controller.** The pool's goroutines don't recover (`actorcalls/pool.go:98`), while an operation does (`operator.go:281`). I know of no such panic; `TestFVActorsPoolPanic` makes one.
-4. **Rolling back to a version without actors.** The old version refuses the ConfigMap while `actors` is set, and never reconciles a finished workflow that only has the actors finalizer. So before a rollback: remove `actors`, and let or make every workflow lose the finalizer (`actors-abandon`).
+1. **A wrong key or type under `actors` exits the controller**, on a reload and at every start after it, so no workflow is reconciled. `yaml.UnmarshalStrict` reads the whole ConfigMap (`config/controller.go:55`), and a parse error is fatal (`workflow/controller/controller.go:915-919`). Kept by design: any other key does the same on `main`, on purpose since [argoproj/argo-workflows#8295](https://github.com/argoproj/argo-workflows/pull/8295), and `docs/actor-template.md` documents it (lines 30-31). `TypoIsolated` shows the alternative: parse `actors` on its own, and treat an error in it as an invalid actors configuration.
+2. **Fixed (0bf869762): with actors off, a finished workflow kept the finalizer though no actor was left.** `finishWithoutActorsLeft` (`actor_cleanup.go:136`) now looks at what is left before anything looks for a runtime. The fix can't forget an actor, as an actor is put on record before it is started: `NoActorForgotten` in the model, and `TestFVActorsNeverForgotten`, which turns actors off, then on again, after each of a workflow's operations.
+3. **Fixed (bac925ff5): a panic in the actor runtime driver ended the controller.** The pool now recovers it (`actorcalls/pool.go`, `make`) as the call's error. A panic as an actor starts fails its step. One as an actor is deleted keeps the finalizer, and the deletion is tried again.
+4. **Rolling back to a version without actors.** The old version refuses the ConfigMap while `actors` is set, and never reconciles a finished workflow that only has the actors finalizer. So before a rollback: let or make every workflow lose the finalizer, then remove `actors`. `docs/actor-template.md` says so since d1bda3114.
 5. **A workflow waiting for Agent Substrate keeps its place in `parallelism`**, so new workflows may wait for one (`TestFVActorsHangHoldsParallelism`). Running ones don't. A pod that can't be scheduled does the same today.
 
 ### P1: what changes with actors off
 
-`TestFVDifferential` runs every workflow of `examples/` through the controller's operation, with a pretend kubelet, executor, agent and user, in three scenarios, and compares the workflow, pods, task sets, PVCs, ConfigMaps, Services and events after each operation: 672 runs, 1,805 operations. It finds no difference between the base (e1c8d697c) and the branch with no `actors` key, with an invalid one, and with a runtime that never answers. One run differs at times, because the base itself orders a pod's volumes at random. A branch with two predicates broken on purpose differs in 25 runs. `TestFVPredicatesWithoutActors` compares the rewritten predicates over all their inputs.
+`TestFVDifferential` runs every workflow of `examples/` through the controller's operation, with a pretend kubelet, executor, agent and user, in three scenarios, and compares the workflow, pods, task sets, PVCs, ConfigMaps, Services and events after each operation: 672 runs, 1,805 operations. It finds no difference between the base (`main` at c2c9a753c, which the branch has merged) and the branch with no `actors` key, with an invalid one, and with a runtime that never answers. One run differs at times, because the base itself orders a pod's volumes at random. At b63f4e976, a branch with two predicates broken on purpose differed in 25 runs. `TestFVPredicatesWithoutActors` compares the rewritten predicates over all their inputs.
 
 `examples/` does not reach these changes, which apply to every user:
 
@@ -52,10 +59,11 @@ TLC, one worker, 2026-12-17.
 |---|---|
 | A workflow hook held back by parallelism waits, and no longer puts the entry node in Error | `hooks.go` |
 | Errors of HTTP artifacts leave out the query of a signed URL | `workflow/artifacts/http/http.go` |
-| S3 keys with spaces or newlines around them are trimmed before signing | `workflow/artifacts/s3/s3.go` |
 | The controller's Role also lets it patch `workflowtasksets/status` | `manifests/` |
 
-The unit suites of both trees fail the same tests in the container I used, which has no Docker for the database tests and hit Docker Hub's rate limit on image lookups, so those tests say nothing about the branch. One test failed on the base only, and passed when run again.
+S3 access keys are trimmed before signing too, but that is in `main` since [argoproj/argo-workflows#18051](https://github.com/argoproj/argo-workflows/pull/18051).
+
+The unit suites of both trees fail the same tests, all in five packages that need a database: the container I used has no Docker to start one, so those say nothing about the branch. All of `workflow/controller` passes, and its actor tests and `actorcalls` pass with `-race`.
 
 ### Run the Go tests
 

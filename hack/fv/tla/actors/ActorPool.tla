@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Isolation of workflows without actor steps from Agent Substrate, with   *)
 (* the actor pool the controller has at pipekit/argo-workflows             *)
-(* cuts-absorb-v2, b63f4e976. All file:line references are to that commit. *)
+(* cuts-absorb-v2, 5d47dc4f7. All file:line references are to that commit. *)
 (*                                                                         *)
 (*   queue    wfQueue: a key is queued at most once, and a key a worker    *)
 (*            processes is not given to another worker until Done           *)
@@ -30,6 +30,10 @@
 (* did before the pool. STOP_REQUEUES = FALSE drops the calls of a stopped *)
 (* pool without queueing their workflows. Both are wrong on purpose: they  *)
 (* show that the invariants can fail.                                      *)
+(*                                                                         *)
+(* PANICS = TRUE lets any call panic. PANIC_RECOVERED = TRUE is the code   *)
+(* since 5d47dc4f7: the panic is the call's error (pool.go:265 make), not  *)
+(* retried. FALSE is the code at b63f4e976: it ends the controller.        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -38,7 +42,8 @@ CONSTANTS
     POOL_SIZE, CALL_TIMEOUT, BREAKER_WINDOW,
     RELOADS,          \* how often the runtime may be replaced or removed
     MAX_TIME,
-    INLINE_CALLS, STOP_REQUEUES
+    INLINE_CALLS, STOP_REQUEUES,
+    PANICS, PANIC_RECOVERED
 
 Wfs == PodWfs \cup ActorWfs
 
@@ -52,11 +57,12 @@ VARIABLES
     lost,      \* workflows whose calls a stopping pool dropped, not queued yet
     brk,
     step,      \* step[a]: "wait" | "ok" | "error": the actor step
-    podDone
+    podDone,
+    up         \* the controller runs
 
-vars == <<now, queued, enqAt, timer, wk, gen, lastGen, call, lost, brk, step, podDone>>
+vars == <<now, queued, enqAt, timer, wk, gen, lastGen, call, lost, brk, step, podDone, up>>
 
-NoCall == [st |-> "none", gen |-> 0, until |-> 0, unavail |-> FALSE, probe |-> FALSE]
+NoCall == [st |-> "none", gen |-> 0, until |-> 0, unavail |-> FALSE, panic |-> FALSE, probe |-> FALSE]
 Idle == [key |-> NoKey, gen |-> 0, waits |-> FALSE]
 Closed == [open |-> FALSE, until |-> 0, probeOut |-> FALSE]
 
@@ -73,6 +79,7 @@ Init ==
     /\ brk = Closed
     /\ step = [a \in ActorWfs |-> "new"]
     /\ podDone = [p \in PodWfs |-> FALSE]
+    /\ up = TRUE
 
 Processing == {wk[w].key : w \in Workers} \ {NoKey}
 Gettable == queued \ Processing
@@ -88,7 +95,7 @@ Event(k) ==
     /\ k \in PodWfs => ~podDone[k]
     /\ k \in ActorWfs => step[k] = "new"
     /\ Queue({k})
-    /\ UNCHANGED <<now, timer, wk, gen, lastGen, call, lost, brk, step, podDone>>
+    /\ UNCHANGED <<now, timer, wk, gen, lastGen, call, lost, brk, step, podDone, up>>
 
 \* processNextItem (controller.go:1104), newWorkflowOperationCtx
 \* (operator.go:248), which takes the runtime.
@@ -97,14 +104,14 @@ Get(w) ==
     /\ \E k \in Gettable :
         /\ queued' = queued \ {k}
         /\ wk' = [wk EXCEPT ![w] = [key |-> k, gen |-> gen, waits |-> FALSE]]
-    /\ UNCHANGED <<now, enqAt, timer, gen, lastGen, call, lost, brk, step, podDone>>
+    /\ UNCHANGED <<now, enqAt, timer, gen, lastGen, call, lost, brk, step, podDone, up>>
 
 \* A workflow without actor steps makes no runtime call.
 OperatePod(w) ==
     /\ wk[w].key \in PodWfs
     /\ podDone' = [podDone EXCEPT ![wk[w].key] = TRUE]
     /\ wk' = [wk EXCEPT ![w] = Idle]
-    /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step>>
+    /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step, up>>
 
 Refused == brk.open /\ (now < brk.until \/ brk.probeOut)
 
@@ -134,7 +141,8 @@ OperateActor(w) ==
                   /\ call' = [call EXCEPT ![a] = NoCall]
                   /\ IF call[a].unavail
                      THEN retry /\ step' = [step EXCEPT ![a] = "wait"]
-                     ELSE step' = [step EXCEPT ![a] = "ok"] /\ UNCHANGED timer
+                     ELSE /\ step' = [step EXCEPT ![a] = IF call[a].panic THEN "error" ELSE "ok"]
+                          /\ UNCHANGED timer
                   /\ wk' = [wk EXCEPT ![w] = Idle]
                   /\ UNCHANGED brk
              ELSE IF mine
@@ -155,14 +163,14 @@ OperateActor(w) ==
                   /\ step' = [step EXCEPT ![a] = "wait"]
                   /\ wk' = IF INLINE_CALLS THEN [wk EXCEPT ![w].waits = TRUE] ELSE [wk EXCEPT ![w] = Idle]
                   /\ UNCHANGED timer
-    /\ UNCHANGED <<now, queued, enqAt, gen, lastGen, lost, podDone>>
+    /\ UNCHANGED <<now, queued, enqAt, gen, lastGen, lost, podDone, up>>
 
 \* INLINE_CALLS: the operation goes on once its call has returned.
 InlineReturn(w) ==
     /\ wk[w].waits
     /\ call[wk[w].key].st \in {"done", "none"}
     /\ wk' = [wk EXCEPT ![w].waits = FALSE]
-    /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step, podDone>>
+    /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step, podDone, up>>
 
 \* A pool goroutine takes a call (pool.go:234) and makes it. Substrate
 \* answers after d ticks, or never: then the call times out, unavailable.
@@ -171,11 +179,14 @@ PoolCall(a) ==
     /\ InFlight < POOL_SIZE
     /\ \/ \E d \in 0..CALL_TIMEOUT : \E u \in BOOLEAN :
             call' = [call EXCEPT ![a].st = "flight", ![a].until = now + d, ![a].unavail = u]
+       \/ /\ PANICS
+          /\ \E d \in 0..CALL_TIMEOUT :
+                call' = [call EXCEPT ![a].st = "flight", ![a].until = now + d, ![a].panic = TRUE]
        \/ call' = [call EXCEPT ![a].st = "flight", ![a].until = now + CALL_TIMEOUT, ![a].unavail = TRUE]
-    /\ UNCHANGED <<now, queued, enqAt, timer, wk, gen, lastGen, lost, brk, step, podDone>>
+    /\ UNCHANGED <<now, queued, enqAt, timer, wk, gen, lastGen, lost, brk, step, podDone, up>>
 
-\* The call returns: Breaker.Record (breaker.go:102), then requeue
-\* (pool.go:253-255).
+\* The call returns: Breaker.Record, then requeue (pool.go:247-258). A panic
+\* counts as an answer.
 PoolReturn(a) ==
     /\ call[a].st = "flight"
     /\ now >= call[a].until
@@ -185,6 +196,7 @@ PoolReturn(a) ==
                []   ~call[a].unavail /\ call[a].probe -> Closed
                []   OTHER -> brk
     /\ Queue({a})
+    /\ up' = (up /\ (call[a].panic => PANIC_RECOVERED))
     /\ UNCHANGED <<now, timer, wk, gen, lastGen, lost, step, podDone>>
 
 \* A configuration reload replaces the runtime (g > 0) or removes it
@@ -201,7 +213,7 @@ Reload ==
     /\ lost' = {a \in ActorWfs : call[a].st \in {"queued", "flight"}}
     /\ call' = [a \in ActorWfs |-> NoCall]
     /\ brk' = Closed
-    /\ UNCHANGED <<now, queued, enqAt, timer, wk, step, podDone>>
+    /\ UNCHANGED <<now, queued, enqAt, timer, wk, step, podDone, up>>
 
 \* Stop has returned: SetActorRuntime queues the lost calls' workflows
 \* (actor.go:175-177).
@@ -209,14 +221,14 @@ Stopped ==
     /\ lost # {}
     /\ lost' = {}
     /\ IF STOP_REQUEUES THEN Queue(lost) ELSE UNCHANGED <<queued, enqAt>>
-    /\ UNCHANGED <<now, timer, wk, gen, lastGen, call, brk, step, podDone>>
+    /\ UNCHANGED <<now, timer, wk, gen, lastGen, call, brk, step, podDone, up>>
 
 \* woc.requeue's backoff is over.
 Timer(a) ==
     /\ timer[a]
     /\ timer' = [timer EXCEPT ![a] = FALSE]
     /\ Queue({a})
-    /\ UNCHANGED <<now, wk, gen, lastGen, call, lost, brk, step, podDone>>
+    /\ UNCHANGED <<now, wk, gen, lastGen, call, lost, brk, step, podDone, up>>
 
 Instant ==
     \/ \E w \in Workers : \/ wk[w].key = NoKey /\ Gettable # {}
@@ -229,9 +241,11 @@ Tick ==
     /\ now < MAX_TIME
     /\ ~Instant
     /\ now' = now + 1
-    /\ UNCHANGED <<queued, enqAt, timer, wk, gen, lastGen, call, lost, brk, step, podDone>>
+    /\ UNCHANGED <<queued, enqAt, timer, wk, gen, lastGen, call, lost, brk, step, podDone, up>>
 
 Next ==
+  /\ up
+  /\
     \/ Tick \/ Reload \/ Stopped
     \/ \E k \in Wfs : Event(k)
     \/ \E w \in Workers : Get(w) \/ OperatePod(w) \/ OperateActor(w) \/ InlineReturn(w)
@@ -254,4 +268,7 @@ NoLostWakeup ==
         \/ call[a].st \in {"queued", "flight"}
 
 PoolBounded == InFlight <= POOL_SIZE
+
+\* Nothing an actor workflow does ends the controller.
+ControllerUp == up
 =============================================================================

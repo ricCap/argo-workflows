@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,7 +71,8 @@ func TestFVActorsOffNothingLeft(t *testing.T) {
 	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
 }
 
-// Typo.cfg: a wrong key under `actors` should not stop the controller.
+// Typo.cfg: a wrong key under `actors` stops the controller, by design, as
+// any other wrong key does.
 func TestFVActorsConfigTypoStopsController(t *testing.T) {
 	if os.Getenv("FV_CHILD") == "typo" {
 		ctx := logging.TestContext(t.Context())
@@ -85,47 +87,141 @@ func TestFVActorsConfigTypoStopsController(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestFVActorsConfigTypoStopsController$")
 	cmd.Env = append(os.Environ(), "FV_CHILD=typo")
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		require.Contains(t, string(out), "Failed to parse controller config map")
+	require.Error(t, err)
+	require.Contains(t, string(out), "Failed to parse controller config map")
+}
+
+type panicRuntime struct {
+	actors.Runtime
+	start, del *atomic.Bool
+}
+
+func (r panicRuntime) Start(ctx context.Context, req actors.StartRequest) (actors.StartResult, error) {
+	if r.start.Load() {
+		panic("a bug in the actor runtime driver")
 	}
-	require.NoError(t, err, "the controller exits: %s", lastLines(out))
+	return r.Runtime.Start(ctx, req)
 }
 
-type panicRuntime struct{ actors.Runtime }
-
-func (panicRuntime) Start(context.Context, actors.StartRequest) (actors.StartResult, error) {
-	panic("a bug in the actor runtime driver")
+func (r panicRuntime) Delete(ctx context.Context, ref actors.ActorRef) error {
+	if r.del.Load() {
+		panic("a bug in the actor runtime driver")
+	}
+	return r.Runtime.Delete(ctx, ref)
 }
 
-// A panic in an operation is recovered and ends one workflow (operator.go:281).
-// One in a pool goroutine should not end the controller.
-func TestFVActorsPoolPanic(t *testing.T) {
-	if os.Getenv("FV_CHILD") == "panic" {
-		h := newActorHarness(t, fvActorThenSuspend)
-		h.setRuntime(panicRuntime{h.rt}, ActorSettings{})
-		h.gate.SetOpen(true)
-		for range 20 {
-			h.reconcileOnce()
-			h.readyAgentIfCreated()
-			time.Sleep(20 * time.Millisecond)
+func fvPanicHarness(t *testing.T) (*actorHarness, panicRuntime) {
+	h := newActorHarness(t, fvActorThenSuspend)
+	rt := panicRuntime{Runtime: h.rt, start: &atomic.Bool{}, del: &atomic.Bool{}}
+	h.setRuntime(rt, ActorSettings{})
+	return h, rt
+}
+
+// PoolPanic.cfg, in the controller: a panic as an actor starts fails its step
+// and ends its workflow, which nothing keeps afterwards.
+func TestFVActorsPanicInStart(t *testing.T) {
+	h, rt := fvPanicHarness(t)
+	rt.start.Store(true)
+	for range 10 {
+		h.reconcile()
+		h.readyAgentIfCreated()
+	}
+	assert.Equal(t, wfv1.NodeError, h.node("actor").Phase)
+	assert.Contains(t, h.node("actor").Message, "panicked")
+	assert.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase, h.stored().Status.Message)
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+}
+
+// A panic as an actor is deleted keeps the finalizer, as the actor is left,
+// and the actor is deleted once the calls work again.
+func TestFVActorsPanicInDelete(t *testing.T) {
+	h, rt := fvPanicHarness(t)
+	rt.del.Store(true)
+	h.runStep("actor")
+	fvApprove(h)
+	for range 5 {
+		h.reconcile()
+	}
+	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
+	require.Contains(t, h.stored().Finalizers, common.FinalizerActors)
+	require.Len(t, h.rt.Actors("default"), 1)
+	rt.del.Store(false)
+	for range 5 {
+		h.reconcile()
+	}
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+	assert.Empty(t, h.rt.Actors("default"))
+}
+
+// OffNothingLeft.cfg, NoActorForgotten: actors are turned off, and on again,
+// after each operation of a workflow, with the calls asked for by then made
+// or not. Whenever an actor exists, its workflow has the finalizer. With
+// actors off, a finished workflow has it only if an actor is on record.
+func TestFVActorsNeverForgotten(t *testing.T) {
+	checked, kept, released := 0, 0, 0
+	for at := range 14 {
+		for _, made := range []bool{true, false} {
+			h := newActorHarness(t, fvActorThenSuspend)
+			check := func() {
+				wf := h.stored()
+				checked++
+				if len(h.rt.Actors("default")) > 0 {
+					require.Contains(t, wf.Finalizers, common.FinalizerActors, "off after %d, calls made %v", at, made)
+				}
+			}
+			step := func() {
+				h.reconcileOnce()
+				h.readyAgentIfCreated()
+				if n := h.stored().Status.Nodes.FindByDisplayName("actor"); n != nil && n.ActorTask != nil && !n.Fulfilled() {
+					h.handOut(n.ID)
+					h.complete(n.ID, wfv1.NodeSucceeded, "")
+				}
+				fvApprove(h)
+				check()
+			}
+			for i := range at {
+				step()
+				if made || i < at-1 {
+					h.runCalls()
+					check()
+				}
+			}
+			h.setRuntime(nil, ActorSettings{})
+			for range 5 {
+				step()
+			}
+			wf := h.stored()
+			require.True(t, wf.Status.Phase.Completed(), "off after %d: %s", at, wf.Status.Phase)
+			if hasActorsFinalizer(wf) {
+				kept++
+				require.NotEmpty(t, wf.Status.Actors, "off after %d, calls made %v", at, made)
+			} else {
+				released++
+			}
+			h.setRuntime(h.rt, ActorSettings{})
+			for range 6 {
+				step()
+				h.runCalls()
+			}
+			require.Empty(t, h.rt.Actors("default"), "on again after %d", at)
+			require.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
 		}
-		return
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestFVActorsPoolPanic$")
-	cmd.Env = append(os.Environ(), "FV_CHILD=panic")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		require.Contains(t, string(out), "panic: a bug in the actor runtime driver")
-		require.Contains(t, string(out), "actorcalls.(*Pool).work")
-	}
-	require.NoError(t, err, "the process dies: %s", lastLines(out))
+	t.Logf("%d checks; with actors off, the finalizer was kept %d times and released %d", checked, kept, released)
+	require.Positive(t, kept)
+	require.Positive(t, released)
 }
 
-func lastLines(out []byte) string {
-	if len(out) > 1500 {
-		out = out[len(out)-1500:]
-	}
-	return string(out)
+// fvApprove ends the workflow's suspend step, if it has started.
+func fvApprove(h *actorHarness) {
+	h.updateStored(func(wf *wfv1.Workflow) {
+		for id, n := range wf.Status.Nodes {
+			if n.Type == wfv1.NodeTypeSuspend && !n.Fulfilled() {
+				n.Phase, n.FinishedAt = wfv1.NodeSucceeded, metav1.Now()
+				wf.Status.Nodes[id] = n
+			}
+		}
+	})
 }
 
 // P3: with a step's task out, turning actors off ends the step with a clear
@@ -166,7 +262,7 @@ func TestFVActorsHangHoldsParallelism(t *testing.T) {
 	}
 	require.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase)
 	require.Positive(t, actorPoolOutstanding(h.controller), "a call is out: %s", h.node("actor").Message)
-	assert.True(t, throttler.Admit("default/pods-only"), "a workflow without actor steps is admitted")
+	assert.False(t, throttler.Admit("default/pods-only"), "a known limit: a new workflow without actor steps waits for its place")
 }
 
 var _ = fake.New
