@@ -1,0 +1,62 @@
+package controller
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	"github.com/argoproj/argo-workflows/v4/workflow/common"
+	"github.com/argoproj/argo-workflows/v4/workflow/validate"
+)
+
+// The predicates the branch rewrote give what the base's gave, for every
+// node that is not an Actor node and every workflow without the actors
+// finalizer. The base's are copied here from e1c8d697c.
+func TestFVPredicatesWithoutActors(t *testing.T) {
+	types := []wfv1.NodeType{
+		wfv1.NodeTypePod, wfv1.NodeTypeContainer, wfv1.NodeTypeSteps, wfv1.NodeTypeStepGroup, wfv1.NodeTypeDAG,
+		wfv1.NodeTypeTaskGroup, wfv1.NodeTypeRetry, wfv1.NodeTypeSkipped, wfv1.NodeTypeSuspend, wfv1.NodeTypeHTTP,
+		wfv1.NodeTypePlugin, "", "Unknown",
+	}
+	phases := []wfv1.NodePhase{"", wfv1.NodePending, wfv1.NodeRunning, wfv1.NodeSucceeded, wfv1.NodeSkipped, wfv1.NodeFailed, wfv1.NodeError, wfv1.NodeOmitted}
+	tri := []*bool{nil, new(true), new(false)}
+	checked, taskSetDiffers := 0, 0
+	for _, nt := range types {
+		for _, ph := range phases {
+			for _, synced := range tri {
+				for _, daemoned := range tri {
+					n := wfv1.NodeStatus{ID: "n", Type: nt, Phase: ph, TaskResultSynced: synced, Daemoned: daemoned, BoundaryID: "b"}
+					checked++
+					assert.Equal(t, nt == wfv1.NodeTypePod, n.IsExecutorNode(), "%+v", n)
+					assert.Equal(t, nt == wfv1.NodeTypeHTTP || nt == wfv1.NodeTypePlugin, n.IsTaskSetNode())
+					counted := nt == wfv1.NodeTypePod || nt == wfv1.NodeTypeSteps || nt == wfv1.NodeTypeDAG
+					active := ph == wfv1.NodePending || ph == wfv1.NodeRunning
+					assert.Equal(t, counted && active, getActiveChildrenCounter("b")(n))
+					assert.Equal(t, counted && (ph == wfv1.NodeFailed || ph == wfv1.NodeError), getUnsuccessfulChildrenCounter("b")(n))
+					base := n.IsTaskSetNode() && n.Fulfilled()
+					if base != taskSetNodeEnded(&n) {
+						taskSetDiffers++
+						// Only a node waiting for a task result, or a daemon,
+						// differs, and an HTTP or plugin node is neither:
+						// http_template.go:12 and plugin_template.go:15 omit
+						// TaskResultSynced, and cached nodes have it true.
+						assert.True(t, synced != nil && !*synced || daemoned != nil && *daemoned, "%+v", n)
+					}
+				}
+			}
+		}
+	}
+	for _, completed := range []string{"", "false", "true"} {
+		for _, finalizers := range [][]string{nil, {"other"}, {common.FinalizerArtifactGC}, {"other", common.FinalizerArtifactGC}} {
+			wf := &metav1.ObjectMeta{Labels: map[string]string{common.LabelKeyCompleted: completed}, Finalizers: finalizers}
+			gc := len(finalizers) > 0 && finalizers[len(finalizers)-1] == common.FinalizerArtifactGC
+			assert.Equal(t, completed != "true" || gc, reconciliationNeeded(wf))
+			assert.False(t, onlyActorsLeft(wf))
+			checked++
+		}
+	}
+	assert.NoError(t, validate.StrictActorTemplates(map[string]any{"spec": map[string]any{"templates": []any{map[string]any{"name": "a", "unknown": 1}}}}))
+	t.Logf("checked %d inputs; taskSetNodeEnded differs on %d unreachable ones", checked, taskSetDiffers)
+}

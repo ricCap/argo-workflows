@@ -1,0 +1,172 @@
+package controller
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	apiv1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/argoproj/argo-workflows/v4/config"
+	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	"github.com/argoproj/argo-workflows/v4/util/logging"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
+	"github.com/argoproj/argo-workflows/v4/workflow/common"
+)
+
+const fvActorThenSuspend = `
+metadata:
+  name: actors
+  namespace: default
+  uid: actors-uid
+spec:
+  entrypoint: main
+  templates:
+  - name: main
+    steps:
+    - - {name: actor, template: actor}
+    - - {name: wait, template: wait}
+  - name: actor
+    actor:
+      image: ` + actorImage + `
+      command: [true]
+  - name: wait
+    suspend: {}
+`
+
+// OffNothingLeft.cfg: the workflow's only actor is deleted, then actors are
+// turned off, then the workflow completes. Nothing is left to delete, so the
+// finalizer should go.
+func TestFVActorsOffNothingLeft(t *testing.T) {
+	h := newActorHarness(t, fvActorThenSuspend)
+	h.runStep("actor")
+	for range 5 {
+		h.reconcile()
+	}
+	require.Empty(t, h.rt.Actors("default"), "the actor is deleted")
+	require.Empty(t, h.stored().Status.Actors, "no actor is left on record")
+	require.Contains(t, h.stored().Finalizers, common.FinalizerActors)
+
+	h.setRuntime(nil, ActorSettings{})
+	h.updateStored(func(wf *wfv1.Workflow) {
+		for id, n := range wf.Status.Nodes {
+			if n.Type == wfv1.NodeTypeSuspend {
+				n.Phase = wfv1.NodeSucceeded
+				n.FinishedAt = metav1.Now()
+				wf.Status.Nodes[id] = n
+			}
+		}
+	})
+	for range 5 {
+		h.reconcile()
+	}
+	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase, "the workflow completes with actors off")
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+}
+
+// Typo.cfg: a wrong key under `actors` should not stop the controller.
+func TestFVActorsConfigTypoStopsController(t *testing.T) {
+	if os.Getenv("FV_CHILD") == "typo" {
+		ctx := logging.TestContext(t.Context())
+		cancel, c := newController(ctx)
+		defer cancel()
+		c.configController = config.NewController("argo", "workflow-controller-configmap", c.kubeclientset)
+		c.updateConfigFromConfigMap(ctx, &apiv1.ConfigMap{Data: map[string]string{
+			"actors": "substrate:\n  adress: api.ate-system.svc:443\n",
+		}})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFVActorsConfigTypoStopsController$")
+	cmd.Env = append(os.Environ(), "FV_CHILD=typo")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		require.Contains(t, string(out), "Failed to parse controller config map")
+	}
+	require.NoError(t, err, "the controller exits: %s", lastLines(out))
+}
+
+type panicRuntime struct{ actors.Runtime }
+
+func (panicRuntime) Start(context.Context, actors.StartRequest) (actors.StartResult, error) {
+	panic("a bug in the actor runtime driver")
+}
+
+// A panic in an operation is recovered and ends one workflow (operator.go:281).
+// One in a pool goroutine should not end the controller.
+func TestFVActorsPoolPanic(t *testing.T) {
+	if os.Getenv("FV_CHILD") == "panic" {
+		h := newActorHarness(t, fvActorThenSuspend)
+		h.setRuntime(panicRuntime{h.rt}, ActorSettings{})
+		h.gate.SetOpen(true)
+		for range 20 {
+			h.reconcileOnce()
+			h.readyAgentIfCreated()
+			time.Sleep(20 * time.Millisecond)
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFVActorsPoolPanic$")
+	cmd.Env = append(os.Environ(), "FV_CHILD=panic")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		require.Contains(t, string(out), "panic: a bug in the actor runtime driver")
+		require.Contains(t, string(out), "actorcalls.(*Pool).work")
+	}
+	require.NoError(t, err, "the process dies: %s", lastLines(out))
+}
+
+func lastLines(out []byte) string {
+	if len(out) > 1500 {
+		out = out[len(out)-1500:]
+	}
+	return string(out)
+}
+
+// P3: with a step's task out, turning actors off ends the step with a clear
+// error, and the workflow completes. The finalizer stays, by design, as an
+// actor is left, until the annotation.
+func TestFVActorsOffWhileRunning(t *testing.T) {
+	h := newActorHarness(t, fvActorThenSuspend)
+	node := h.dispatch("actor")
+	h.handOut(node.ID)
+	h.reconcile()
+	h.setRuntime(nil, ActorSettings{})
+	for range 5 {
+		h.reconcile()
+	}
+	wf := h.stored()
+	assert.True(t, wf.Status.Phase.Completed(), "phase %s", wf.Status.Phase)
+	assert.Equal(t, wfv1.NodeError, h.node("actor").Phase)
+	assert.Contains(t, h.node("actor").Message, actorRuntimeNotConfiguredMessage)
+	assert.Contains(t, wf.Finalizers, common.FinalizerActors, "an actor is left in the runtime")
+	assert.True(t, onlyActorsLeft(wf), "it holds no place in the parallelism")
+	h.annotateAbandon("true")
+	h.reconcile()
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+}
+
+// A started actor workflow that waits for a runtime that never answers keeps
+// its place in the controller's parallelism.
+func TestFVActorsHangHoldsParallelism(t *testing.T) {
+	h := newActorHarness(t, fvActorThenSuspend, func(c *WorkflowController) { c.Config.Parallelism = 1 })
+	throttler := h.controller.throttler
+	throttler.Add("default/actors", 0, time.Now())
+	require.True(t, throttler.Admit("default/actors"))
+	throttler.Add("default/pods-only", 0, time.Now())
+	for range 10 {
+		h.reconcileOnce()
+		h.readyAgentIfCreated()
+		h.processStored()
+	}
+	require.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase)
+	require.Positive(t, actorPoolOutstanding(h.controller), "a call is out: %s", h.node("actor").Message)
+	assert.True(t, throttler.Admit("default/pods-only"), "a workflow without actor steps is admitted")
+}
+
+var _ = fake.New

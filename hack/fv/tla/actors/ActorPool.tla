@@ -1,0 +1,257 @@
+------------------------------ MODULE ActorPool ------------------------------
+(***************************************************************************)
+(* Isolation of workflows without actor steps from Agent Substrate, with   *)
+(* the actor pool the controller has at pipekit/argo-workflows             *)
+(* cuts-absorb-v2, b63f4e976. All file:line references are to that commit. *)
+(*                                                                         *)
+(*   queue    wfQueue: a key is queued at most once, and a key a worker    *)
+(*            processes is not given to another worker until Done           *)
+(*            (workflow/controller/controller.go:1104-1108).               *)
+(*   op       One operation takes the runtime and its pool when it starts  *)
+(*            (actor.go:222 forOperation), and asks the pool for calls     *)
+(*            (actorcalls/pool.go:162 do). It never waits for an answer.   *)
+(*   pool     PoolSize goroutines make the calls (pool.go:224 work), at    *)
+(*            most one per actor (pool.go:167-181), and queue the workflow *)
+(*            once a call returns (pool.go:255).                           *)
+(*   breaker  actorcalls/breaker.go: an unavailable answer opens it, then  *)
+(*            one probe goes through. The window does not double here.     *)
+(*   reload   SetActorRuntime (actor.go:162-179) puts the new pool in      *)
+(*            place, then stops the old one, waits for its goroutines      *)
+(*            (pool.go:121-137), and queues the workflows whose calls were *)
+(*            lost. Reloading to no runtime turns actors off.              *)
+(*                                                                         *)
+(* Each actor workflow has one actor here, and its step needs one call.    *)
+(*                                                                         *)
+(* Time: `now` counts ticks, and passes only when nothing that takes no    *)
+(* time can happen (maximal progress). A call takes any time up to         *)
+(* CALL_TIMEOUT; one that never gets an answer ends then, unavailable.     *)
+(*                                                                         *)
+(* INLINE_CALLS = TRUE makes the operation wait for its call, as the code  *)
+(* did before the pool. STOP_REQUEUES = FALSE drops the calls of a stopped *)
+(* pool without queueing their workflows. Both are wrong on purpose: they  *)
+(* show that the invariants can fail.                                      *)
+(***************************************************************************)
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS
+    Workers, PodWfs, ActorWfs, NoKey,
+    POOL_SIZE, CALL_TIMEOUT, BREAKER_WINDOW,
+    RELOADS,          \* how often the runtime may be replaced or removed
+    MAX_TIME,
+    INLINE_CALLS, STOP_REQUEUES
+
+Wfs == PodWfs \cup ActorWfs
+
+VARIABLES
+    now, queued, enqAt,
+    timer,     \* timer[a]: the workflow asked to be queued again later
+    wk,        \* wk[w]: the operation worker w runs
+    gen,       \* the current runtime's generation; 0 is no runtime
+    lastGen,   \* the last generation given out
+    call,      \* call[a]: the actor's call in the pool of generation call[a].gen
+    lost,      \* workflows whose calls a stopping pool dropped, not queued yet
+    brk,
+    step,      \* step[a]: "wait" | "ok" | "error": the actor step
+    podDone
+
+vars == <<now, queued, enqAt, timer, wk, gen, lastGen, call, lost, brk, step, podDone>>
+
+NoCall == [st |-> "none", gen |-> 0, until |-> 0, unavail |-> FALSE, probe |-> FALSE]
+Idle == [key |-> NoKey, gen |-> 0, waits |-> FALSE]
+Closed == [open |-> FALSE, until |-> 0, probeOut |-> FALSE]
+
+Init ==
+    /\ now = 0
+    /\ queued = {}
+    /\ enqAt = [k \in Wfs |-> 0]
+    /\ timer = [a \in ActorWfs |-> FALSE]
+    /\ wk = [w \in Workers |-> Idle]
+    /\ gen = 1
+    /\ lastGen = 1
+    /\ call = [a \in ActorWfs |-> NoCall]
+    /\ lost = {}
+    /\ brk = Closed
+    /\ step = [a \in ActorWfs |-> "new"]
+    /\ podDone = [p \in PodWfs |-> FALSE]
+
+Processing == {wk[w].key : w \in Workers} \ {NoKey}
+Gettable == queued \ Processing
+InFlight == Cardinality({a \in ActorWfs : call[a].st = "flight"})
+
+Queue(ks) ==
+    /\ queued' = queued \cup ks
+    /\ enqAt' = [k \in Wfs |-> IF k \in ks \ queued THEN now ELSE enqAt[k]]
+
+\* An informer event, for a workflow that is not finished.
+Event(k) ==
+    /\ k \notin queued
+    /\ k \in PodWfs => ~podDone[k]
+    /\ k \in ActorWfs => step[k] = "new"
+    /\ Queue({k})
+    /\ UNCHANGED <<now, timer, wk, gen, lastGen, call, lost, brk, step, podDone>>
+
+\* processNextItem (controller.go:1104), newWorkflowOperationCtx
+\* (operator.go:248), which takes the runtime.
+Get(w) ==
+    /\ wk[w].key = NoKey
+    /\ \E k \in Gettable :
+        /\ queued' = queued \ {k}
+        /\ wk' = [wk EXCEPT ![w] = [key |-> k, gen |-> gen, waits |-> FALSE]]
+    /\ UNCHANGED <<now, enqAt, timer, gen, lastGen, call, lost, brk, step, podDone>>
+
+\* A workflow without actor steps makes no runtime call.
+OperatePod(w) ==
+    /\ wk[w].key \in PodWfs
+    /\ podDone' = [podDone EXCEPT ![wk[w].key] = TRUE]
+    /\ wk' = [wk EXCEPT ![w] = Idle]
+    /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step>>
+
+Refused == brk.open /\ (now < brk.until \/ brk.probeOut)
+
+\* The operation of an actor workflow, at its call: startActorStep
+\* (actor.go:598-711), Pool.do (pool.go:162-194).
+OperateActor(w) ==
+    LET a == wk[w].key
+        g == wk[w].gen
+        mine == call[a].gen = g /\ call[a].st # "none"
+        retry == timer' = [timer EXCEPT ![a] = TRUE]
+    IN
+    /\ a \in ActorWfs
+    /\ ~wk[w].waits
+    /\ \/ /\ step[a] \in {"ok", "error"}
+          /\ wk' = [wk EXCEPT ![w] = Idle]
+          /\ UNCHANGED <<timer, call, brk, step>>
+       \/ /\ step[a] \in {"new", "wait"}
+          /\ IF g = 0
+             THEN \* actorRuntimeNotConfiguredMessage (actor.go:602, 504)
+                  /\ step' = [step EXCEPT ![a] = "error"]
+                  /\ wk' = [wk EXCEPT ![w] = Idle]
+                  /\ UNCHANGED <<timer, call, brk>>
+             ELSE IF mine /\ call[a].st = "done"
+             THEN \* the outcome is taken (pool.go:169); an unavailable one
+                  \* is transient, and queues the workflow with backoff
+                  \* (operator.go:3834)
+                  /\ call' = [call EXCEPT ![a] = NoCall]
+                  /\ IF call[a].unavail
+                     THEN retry /\ step' = [step EXCEPT ![a] = "wait"]
+                     ELSE step' = [step EXCEPT ![a] = "ok"] /\ UNCHANGED timer
+                  /\ wk' = [wk EXCEPT ![w] = Idle]
+                  /\ UNCHANGED brk
+             ELSE IF mine
+             THEN \* pending: the pool queues the workflow (pool.go:179)
+                  /\ step' = [step EXCEPT ![a] = "wait"]
+                  /\ wk' = [wk EXCEPT ![w] = Idle]
+                  /\ UNCHANGED <<timer, call, brk>>
+             ELSE IF g # gen \/ Refused
+             THEN \* "being replaced" (pool.go:182), or the breaker's
+                  \* refusal (pool.go:185): both transient
+                  /\ retry
+                  /\ step' = [step EXCEPT ![a] = "wait"]
+                  /\ wk' = [wk EXCEPT ![w] = Idle]
+                  /\ UNCHANGED <<call, brk>>
+             ELSE \* queued for the pool (pool.go:189-193)
+                  /\ call' = [call EXCEPT ![a] = [NoCall EXCEPT !.st = "queued", !.gen = g, !.probe = brk.open]]
+                  /\ brk' = IF brk.open THEN [brk EXCEPT !.probeOut = TRUE] ELSE brk
+                  /\ step' = [step EXCEPT ![a] = "wait"]
+                  /\ wk' = IF INLINE_CALLS THEN [wk EXCEPT ![w].waits = TRUE] ELSE [wk EXCEPT ![w] = Idle]
+                  /\ UNCHANGED timer
+    /\ UNCHANGED <<now, queued, enqAt, gen, lastGen, lost, podDone>>
+
+\* INLINE_CALLS: the operation goes on once its call has returned.
+InlineReturn(w) ==
+    /\ wk[w].waits
+    /\ call[wk[w].key].st \in {"done", "none"}
+    /\ wk' = [wk EXCEPT ![w].waits = FALSE]
+    /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step, podDone>>
+
+\* A pool goroutine takes a call (pool.go:234) and makes it. Substrate
+\* answers after d ticks, or never: then the call times out, unavailable.
+PoolCall(a) ==
+    /\ call[a].st = "queued"
+    /\ InFlight < POOL_SIZE
+    /\ \/ \E d \in 0..CALL_TIMEOUT : \E u \in BOOLEAN :
+            call' = [call EXCEPT ![a].st = "flight", ![a].until = now + d, ![a].unavail = u]
+       \/ call' = [call EXCEPT ![a].st = "flight", ![a].until = now + CALL_TIMEOUT, ![a].unavail = TRUE]
+    /\ UNCHANGED <<now, queued, enqAt, timer, wk, gen, lastGen, lost, brk, step, podDone>>
+
+\* The call returns: Breaker.Record (breaker.go:102), then requeue
+\* (pool.go:253-255).
+PoolReturn(a) ==
+    /\ call[a].st = "flight"
+    /\ now >= call[a].until
+    /\ call' = [call EXCEPT ![a].st = "done"]
+    /\ brk' = CASE call[a].unavail /\ (call[a].probe \/ ~brk.open) ->
+                     [open |-> TRUE, until |-> now + BREAKER_WINDOW, probeOut |-> FALSE]
+               []   ~call[a].unavail /\ call[a].probe -> Closed
+               []   OTHER -> brk
+    /\ Queue({a})
+    /\ UNCHANGED <<now, timer, wk, gen, lastGen, lost, step, podDone>>
+
+\* A configuration reload replaces the runtime (g > 0) or removes it
+\* (g = 0): the new pool is in place, and the old one dropped its calls that
+\* have not returned (pool.go:121-133). An outcome nobody took is lost too:
+\* its workflow has been queued.
+Reload ==
+    /\ lastGen <= RELOADS
+    /\ lost = {}
+    /\ \E g \in {0, lastGen + 1} :
+        /\ g # gen
+        /\ gen' = g
+    /\ lastGen' = lastGen + 1
+    /\ lost' = {a \in ActorWfs : call[a].st \in {"queued", "flight"}}
+    /\ call' = [a \in ActorWfs |-> NoCall]
+    /\ brk' = Closed
+    /\ UNCHANGED <<now, queued, enqAt, timer, wk, step, podDone>>
+
+\* Stop has returned: SetActorRuntime queues the lost calls' workflows
+\* (actor.go:175-177).
+Stopped ==
+    /\ lost # {}
+    /\ lost' = {}
+    /\ IF STOP_REQUEUES THEN Queue(lost) ELSE UNCHANGED <<queued, enqAt>>
+    /\ UNCHANGED <<now, timer, wk, gen, lastGen, call, brk, step, podDone>>
+
+\* woc.requeue's backoff is over.
+Timer(a) ==
+    /\ timer[a]
+    /\ timer' = [timer EXCEPT ![a] = FALSE]
+    /\ Queue({a})
+    /\ UNCHANGED <<now, wk, gen, lastGen, call, lost, brk, step, podDone>>
+
+Instant ==
+    \/ \E w \in Workers : \/ wk[w].key = NoKey /\ Gettable # {}
+                          \/ wk[w].key # NoKey /\ ~wk[w].waits
+                          \/ wk[w].waits /\ call[wk[w].key].st \in {"done", "none"}
+    \/ \E a \in ActorWfs : \/ call[a].st = "queued" /\ InFlight < POOL_SIZE
+                           \/ call[a].st = "flight" /\ now >= call[a].until
+
+Tick ==
+    /\ now < MAX_TIME
+    /\ ~Instant
+    /\ now' = now + 1
+    /\ UNCHANGED <<queued, enqAt, timer, wk, gen, lastGen, call, lost, brk, step, podDone>>
+
+Next ==
+    \/ Tick \/ Reload \/ Stopped
+    \/ \E k \in Wfs : Event(k)
+    \/ \E w \in Workers : Get(w) \/ OperatePod(w) \/ OperateActor(w) \/ InlineReturn(w)
+    \/ \E a \in ActorWfs : PoolCall(a) \/ PoolReturn(a) \/ Timer(a)
+
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+\* A workflow without actor steps never waits in the queue for Substrate,
+\* for another workflow's calls, or for a configuration reload.
+PodNeverWaits ==
+    \A p \in PodWfs : p \in queued => now = enqAt[p]
+
+\* An actor step that waits is always looked at again: its workflow is
+\* queued, in an operation, timed, has a call out, or is being queued by a
+\* reload.
+NoLostWakeup ==
+    \A a \in ActorWfs : step[a] = "wait" =>
+        \/ a \in queued \/ a \in Processing \/ timer[a] \/ a \in lost
+        \/ call[a].st \in {"queued", "flight"}
+
+PoolBounded == InFlight <= POOL_SIZE
+=============================================================================
