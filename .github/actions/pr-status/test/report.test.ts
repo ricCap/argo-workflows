@@ -102,10 +102,15 @@ test('the badges carry each section count; only Closing links, and it skips keep
       a('inactive', { number: 4, labels: ['problem/stale'] }),
       a('needs-maintainer', { number: 5, labels: ['problem/stale'] }),
       a('exempt', { number: 6, labels: ['problem/stale', 'lifecycle/keep-open'] }),
+      a('in-review', { number: 7 }),
+      a('with-author', { number: 8 }),
+      a('pending', { number: 9 }),
+      a('bot', { number: 10 }),
     ],
     'o/r',
     NOW
   );
+  assert.ok(body.includes('![Active: 3](https://img.shields.io/badge/Active-3-green?style=flat-square)'), 'in review, with author and pending count as active; bots do not');
   assert.ok(body.includes('![Ready to merge: 2](https://img.shields.io/badge/Ready_to_merge-2-brightgreen?style=flat-square)'));
   assert.ok(!body.includes('[![Ready to merge'), 'no dead link on a badge without a label');
   assert.ok(body.includes('![Inactive: 2](https://img.shields.io/badge/Inactive-2-lightgrey?style=flat-square)') && !body.includes('[![Inactive'));

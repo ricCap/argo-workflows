@@ -10,21 +10,26 @@ name: PR Status
 # workflow definition. It must NEVER check out or execute PR-head code, and
 # PR-controlled strings (titles, labels, logins) are only handled as data.
 
+# DISABLED until the maintainers agree on the rules. To enable the daily
+# dry run, replace `workflow_call` with the commented triggers below.
+# `workflow_call` is only a placeholder that keeps this file a valid
+# workflow: nothing in this repository calls it, so it never runs.
 on:
-  schedule:
-    # Daily at 01:00 UTC, before stale.yaml's 02:00 run: a label added today
-    # is then 14 days old at that run 14 days later, so the PR closes on day 42.
-    - cron: '0 1 * * *'
-  workflow_dispatch:
-    inputs:
-      dry-run:
-        description: Change no PR; only update the status issue
-        type: boolean
-        default: true
-      cleanup:
-        description: Only remove problem/stale wherever a bot added it (to undo the job)
-        type: boolean
-        default: false
+  workflow_call:
+  # schedule:
+  #   # Daily at 01:00 UTC, before stale.yaml's 02:00 run: a label added today
+  #   # is then 14 days old at that run 14 days later, so the PR closes on day 42.
+  #   - cron: '0 1 * * *'
+  # workflow_dispatch:
+  #   inputs:
+  #     dry-run:
+  #       description: Change no PR; only update the status issue
+  #       type: boolean
+  #       default: true
+  #     cleanup:
+  #       description: Only remove problem/stale wherever a bot added it (to undo the job)
+  #       type: boolean
+  #       default: false
 
 permissions: {} # default deny; the job grants the minimum it needs
 

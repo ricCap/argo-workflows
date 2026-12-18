@@ -234,6 +234,11 @@ export function renderReport(assessments: Assessment[], repo: string, now: Date,
   const exempt = by('exempt', longestWaitingFirst);
   // Every open PR stale.yaml will close, however it got the label. It never
   // closes a PR labelled keep-open.
+  // Active: open PRs in no other badge's section, being worked on by their
+  // author or a reviewer (in review, waiting on the author under 14 days, or
+  // pending GitHub's checks). With it, the section badges add up to every
+  // open PR except bots'; Closing is a subset of the others.
+  const active = assessments.filter((a) => a.section === 'in-review' || a.section === 'with-author' || a.section === 'pending').length;
   const closing = assessments.filter((a) => a.pr.labels.includes(STALE_LABEL) && !a.pr.labels.includes(KEEP_OPEN_LABEL)).length;
 
   const pr: Column = { header: 'PR', cell: (a) => prLink(repo, a.pr.number) };
@@ -277,6 +282,7 @@ export function renderReport(assessments: Assessment[], repo: string, now: Date,
       [
         badge('Ready to merge', ready.length, 'brightgreen'),
         badge('Awaiting review', awaiting.length, 'blue'),
+        badge('Active', active, 'green'),
         badge('Needs a maintainer', review.length, 'orange'),
         badge('Inactive', inactive.length, 'lightgrey'),
         badge('Closing', closing, 'red', labelSearch(repo, STALE_LABEL)),
