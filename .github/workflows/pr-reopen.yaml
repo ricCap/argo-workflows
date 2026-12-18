@@ -5,7 +5,7 @@ name: Reopen inactive PR
 # reopen a PR they closed themselves, so without this a contributor cannot
 # act on the close message's invitation to reopen.
 #
-# Only PRs that stale.yaml closed (labelled solution/inactive) and only their
+# Only PRs that stale.yaml closed (labelled solution/stale) and only their
 # author. Never checks out code; the comment body is compared, not run.
 
 # DISABLED until the maintainers agree on the rules and label names. To
@@ -30,7 +30,7 @@ jobs:
       github.event.issue.state == 'closed' &&
       github.event.comment.body == '/reopen' &&
       github.event.comment.user.login == github.event.issue.user.login &&
-      contains(github.event.issue.labels.*.name, 'solution/inactive')
+      contains(github.event.issue.labels.*.name, 'solution/stale')
     permissions:
       pull-requests: write # reopen the PR and remove the inactivity labels
     runs-on: ubuntu-26.04
@@ -48,9 +48,9 @@ jobs:
           PR_NUMBER: ${{ github.event.issue.number }}
         run: |
           gh pr reopen "$PR_NUMBER" --repo "$REPO"
-          # The daily PR status job re-adds problem/inactive if the PR is
-          # still waiting on its author, which restarts stale.yaml's count.
+          # The /reopen comment is the author's activity, so the daily PR
+          # status job only marks the PR stale again after 28 more quiet days.
           # A label that is not on the PR answers 404; that is fine.
-          for label in solution/inactive problem/stale problem/inactive; do
+          for label in solution/stale problem/stale; do
             gh api --method DELETE "repos/$REPO/issues/$PR_NUMBER/labels/${label//\//%2F}" --silent || true
           done

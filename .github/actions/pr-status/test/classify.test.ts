@@ -1,16 +1,40 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { INACTIVE_AFTER_DAYS, INACTIVE_LABEL, KEEP_OPEN_LABEL, TEST_FAILURE_IDLE_DAYS, assess, idleDays, labelChange } from '../classify.ts';
+import {
+  INACTIVE_AFTER_DAYS,
+  KEEP_OPEN_LABEL,
+  MAX_WARNINGS_PER_RUN,
+  STALE_AFTER_DAYS,
+  STALE_LABEL,
+  assess,
+  emptyState,
+  idleDays,
+  labelChange,
+  needsWarning,
+  nextState,
+  plan,
+} from '../classify.ts';
 import type { Context } from '../classify.ts';
 import type { Config, CheckRun } from '../../../pr-readiness/types.ts';
-import type { PrFacts } from '../types.ts';
+import type { PrFacts, State } from '../types.ts';
 
 const checks = createRequire(import.meta.url)('../../../pr-readiness/checks.config.json') as Config;
 const NOW = new Date('2026-12-13T00:00:00Z');
 const daysAgo = (n: number) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000);
-const ownersYaml = ['owners:', '- joibel', 'approvers:', '- alexec', 'reviewers:', '- blkperl', ''].join('\n');
-const ctx: Context = { now: NOW, defaultBranch: 'main', checks, ownersYaml, approvers: new Set(['joibel', 'alexec']) };
+const iso = (n: number) => daysAgo(n).toISOString();
+
+function ctx(state: State = emptyState()): Context {
+  return {
+    now: NOW,
+    defaultBranch: 'main',
+    checks,
+    approvers: new Set(['joibel', 'alexec']),
+    maintainers: new Set(['joibel', 'alexec', 'blkperl']),
+    state,
+  };
+}
+const seen = (n: number, entry: { conflict?: string; checks?: string }): State => ({ v: 1, seen: { [n]: entry }, warned: {} });
 
 function run(name: string, conclusion: string | null, status = 'completed', app = 'github-actions'): CheckRun {
   return { name, status, conclusion, html_url: '', app: { slug: app } };
@@ -31,139 +55,241 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     labels: [],
     linkedIssues: [42],
     checkRuns: GREEN,
+    ciAwaitingApproval: false,
     createdAt: daysAgo(100),
-    updatedAt: daysAgo(20),
-    lastAuthorActivity: daysAgo(20),
-    lastChangesRequested: null,
+    updatedAt: daysAgo(40),
+    lastAuthorActivity: daysAgo(40),
+    changesRequested: [],
     reviewers: [],
+    labelEvents: [],
+    lastReopened: null,
+    lastConvertedToDraft: null,
     ...over,
   };
 }
+// A PR its author left 40 days ago, as a draft: waiting 40 days.
+const quietDraft = (over: Partial<PrFacts> = {}) => pr({ isDraft: true, ...over });
 
 // --- not waiting on the author ---
 
 test('green, unassigned, unreviewed PR is awaiting review', () => {
-  assert.equal(assess(pr(), ctx).section, 'awaiting-review');
+  const a = assess(pr(), ctx());
+  assert.equal(a.section, 'awaiting-review');
+  assert.deepEqual(a.blockers, []);
+  assert.equal(a.blockedSince, null);
 });
 
-test('a review by an approver or an assignee takes a PR off awaiting review', () => {
-  assert.equal(assess(pr({ reviewers: ['alexec'] }), ctx).section, 'in-review');
-  assert.equal(assess(pr({ assigneeCount: 1 }), ctx).section, 'in-review');
+test('assignment or an approver review takes a PR off awaiting review', () => {
+  assert.equal(assess(pr({ assigneeCount: 1 }), ctx()).section, 'in-review');
+  assert.equal(assess(pr({ reviewers: ['alexec'] }), ctx()).section, 'in-review');
+  assert.equal(assess(pr({ reviewers: ['blkperl'] }), ctx()).section, 'awaiting-review', 'an OWNERS reviewer is not an approver');
 });
 
-test('a review by a non-approver leaves a PR awaiting review', () => {
-  assert.equal(assess(pr({ reviewers: ['blkperl', 'someone'] }), ctx).section, 'awaiting-review');
-});
-
-test('approved green PR is ready to merge', () => {
-  assert.equal(assess(pr({ reviewDecision: 'APPROVED' }), ctx).section, 'ready');
+test('approved and green is ready to merge', () => {
+  assert.equal(assess(pr({ reviewDecision: 'APPROVED' }), ctx()).section, 'ready');
 });
 
 test('a PR with no check runs at all (GitHub drops old ones) counts as green', () => {
-  assert.equal(assess(pr({ checkRuns: [] }), ctx).section, 'awaiting-review');
-  assert.equal(assess(pr({ checkRuns: [], isDraft: true }), ctx).section, 'inactive');
+  assert.equal(assess(pr({ checkRuns: [] }), ctx()).section, 'awaiting-review');
 });
 
-test('covered checks still running keep a PR out of the review lists', () => {
-  assert.equal(assess(pr({ checkRuns: [run('Lint', null, 'in_progress')] }), ctx).section, 'pending');
-});
-
-test('failing tests alone are a note, not a blocker, while the author is active', () => {
-  const a = assess(pr({ checkRuns: [...GREEN, run('E2E Tests (test-api, mysql, true)', 'failure')], lastAuthorActivity: daysAgo(TEST_FAILURE_IDLE_DAYS - 1) }), ctx);
-  assert.equal(a.section, 'awaiting-review');
-  assert.equal(a.testsFailing, true);
-  assert.deepEqual(a.waitingOnAuthor, []);
+test('unit and E2E test failures never block: a note only', () => {
+  for (const name of ['Unit Tests', 'Windows Unit Tests', 'E2E Tests (test-api, mysql, true)']) {
+    const a = assess(pr({ checkRuns: [...GREEN, run(name, 'failure')], lastAuthorActivity: daysAgo(400) }), ctx());
+    assert.equal(a.section, 'awaiting-review', name);
+    assert.equal(a.testsFailing, true, name);
+  }
 });
 
 test('bots are not reported and never labelled', () => {
-  const a = assess(pr({ author: { login: 'renovate', type: 'Bot' }, isDraft: true, labels: [INACTIVE_LABEL] }), ctx);
+  const a = assess(pr({ author: { login: 'renovate', type: 'Bot' }, isDraft: true, labels: [STALE_LABEL] }), ctx());
   assert.equal(a.section, 'bot');
   assert.equal(labelChange(a), null);
 });
 
-// --- waiting on the author ---
-
-test('each author-side blocker puts a linked PR in inactive', () => {
-  const cases: Array<[Partial<PrFacts>, string]> = [
-    [{ isDraft: true }, 'draft'],
-    [{ mergeable: 'CONFLICTING' }, 'merge conflict'],
-    [{ reviewDecision: 'CHANGES_REQUESTED', lastChangesRequested: daysAgo(15), lastAuthorActivity: daysAgo(20) }, 'changes requested'],
-    [{ checkRuns: [run('Lint', 'failure')] }, 'failing: Lint'],
-    [{ checkRuns: [run('DCO', 'failure', 'completed', 'dco')] }, 'failing: DCO (sign-off)'],
-    [{ checkRuns: [...GREEN, run('Unit Tests', 'failure')], lastAuthorActivity: daysAgo(TEST_FAILURE_IDLE_DAYS) }, `tests failing, idle ${TEST_FAILURE_IDLE_DAYS}d+`],
-  ];
-  for (const [over, reason] of cases) {
-    const a = assess(pr(over), ctx);
-    assert.equal(a.section, 'inactive', reason);
-    assert.deepEqual(a.waitingOnAuthor, [reason]);
+test('unknown mergeability or running checks decide nothing, and keep the label as it is', () => {
+  for (const over of [{ mergeable: 'UNKNOWN' }, { checkRuns: [run('Lint', null, 'in_progress')] }]) {
+    for (const labels of [[], [STALE_LABEL]]) {
+      const a = assess(pr({ ...over, labels }), ctx());
+      assert.equal(a.section, 'pending');
+      assert.equal(labelChange(a), null);
+    }
   }
 });
 
-test('a PR waiting on an author active in the last 14 days is left with them, and loses the label', () => {
-  const fresh = assess(pr({ isDraft: true, lastAuthorActivity: daysAgo(INACTIVE_AFTER_DAYS - 1), labels: [INACTIVE_LABEL] }), ctx);
+// --- what counts as waiting on the author ---
+
+test('each blocker puts a quiet, issue-linked PR in inactive', () => {
+  const cases: Array<[Partial<PrFacts>, State, string]> = [
+    [{ isDraft: true }, emptyState(), 'draft'],
+    [{ mergeable: 'CONFLICTING' }, seen(1, { conflict: iso(30) }), 'merge conflict'],
+    [{ changesRequested: [{ by: 'blkperl', at: daysAgo(30) }] }, emptyState(), 'changes requested'],
+    [{ checkRuns: [run('Lint', 'failure'), run('Codegen', 'success'), run('DCO', 'success', 'completed', 'dco')] }, seen(1, { checks: iso(30) }), 'failing: Lint'],
+  ];
+  for (const [over, state, text] of cases) {
+    const a = assess(pr(over), ctx(state));
+    assert.equal(a.section, 'inactive', text);
+    assert.deepEqual(a.blockers.map((b) => b.text), [text]);
+  }
+});
+
+test('changes requested count only from OWNERS members, and only until the author answers', () => {
+  assert.equal(assess(pr({ changesRequested: [{ by: 'passer-by', at: daysAgo(30) }] }), ctx()).section, 'awaiting-review');
+  const answered = assess(pr({ changesRequested: [{ by: 'joibel', at: daysAgo(30) }], lastAuthorActivity: daysAgo(20) }), ctx());
+  assert.deepEqual(answered.blockers, []);
+});
+
+// --- the clock ---
+
+test('the clock starts when the PR started waiting, not when the author went quiet', () => {
+  // The author left 60 days ago; a maintainer asked for changes 3 days ago.
+  const a = assess(pr({ lastAuthorActivity: daysAgo(60), changesRequested: [{ by: 'joibel', at: daysAgo(3) }] }), ctx());
+  assert.equal(a.waitingDays, 3);
+  assert.equal(a.section, 'with-author');
+  assert.equal(labelChange(a), null);
+});
+
+test('a conflict or failing check counts from the first day the job saw it, and a first sighting is today', () => {
+  const c = (state: State) => assess(pr({ lastAuthorActivity: daysAgo(200), mergeable: 'CONFLICTING' }), ctx(state));
+  assert.equal(c(emptyState()).waitingDays, 0);
+  assert.equal(c(seen(1, { conflict: iso(20) })).waitingDays, 20);
+  // but never before the author's last activity
+  assert.equal(assess(pr({ lastAuthorActivity: daysAgo(5), mergeable: 'CONFLICTING' }), ctx(seen(1, { conflict: iso(20) }))).waitingDays, 5);
+});
+
+test('with several blockers the clock runs from the earliest', () => {
+  const a = assess(pr({ isDraft: true, lastAuthorActivity: daysAgo(50), mergeable: 'CONFLICTING' }), ctx(seen(1, { conflict: iso(3) })));
+  assert.equal(a.waitingDays, 50);
+});
+
+test('reopening the PR restarts the clock', () => {
+  assert.equal(assess(quietDraft({ lastReopened: daysAgo(2) }), ctx()).waitingDays, 2);
+});
+
+test('dates in the future count as now', () => {
+  const a = assess(pr({ isDraft: true, lastAuthorActivity: new Date('2099-01-01T00:00:00Z') }), ctx());
+  assert.equal(a.idleDays, 0);
+  assert.equal(a.waitingDays, 0);
+  assert.equal(idleDays(pr({ lastAuthorActivity: new Date('2099-01-01T00:00:00Z') }), NOW), 0);
+});
+
+test('under 14 days waiting the PR is left with its author and loses a bot label', () => {
+  const fresh = assess(quietDraft({ lastAuthorActivity: daysAgo(INACTIVE_AFTER_DAYS - 1), labels: [STALE_LABEL] }), ctx());
   assert.equal(fresh.section, 'with-author');
   assert.equal(labelChange(fresh), 'remove');
-  assert.equal(assess(pr({ isDraft: true, lastAuthorActivity: daysAgo(INACTIVE_AFTER_DAYS) }), ctx).section, 'inactive');
+  assert.equal(assess(quietDraft({ lastAuthorActivity: daysAgo(INACTIVE_AFTER_DAYS) }), ctx()).section, 'inactive');
   // the 14 days apply before the exemptions and the missing-issue rule too
-  assert.equal(assess(pr({ isDraft: true, linkedIssues: [], lastAuthorActivity: daysAgo(1) }), ctx).section, 'with-author');
+  assert.equal(assess(quietDraft({ linkedIssues: [], lastAuthorActivity: daysAgo(1) }), ctx()).section, 'with-author');
 });
 
-test('changes requested no longer count once the author has replied or pushed', () => {
-  const a = assess(pr({ reviewDecision: 'CHANGES_REQUESTED', lastChangesRequested: daysAgo(10), lastAuthorActivity: daysAgo(2) }), ctx);
-  assert.deepEqual(a.waitingOnAuthor, []);
-  assert.notEqual(a.section, 'inactive');
+// --- exemptions ---
+
+test('only keep-open and a non-main base exempt a PR; assigned and OWNERS-authored PRs do not', () => {
+  const exempt = (over: Partial<PrFacts>) => assess(quietDraft(over), ctx());
+  assert.equal(exempt({ labels: [KEEP_OPEN_LABEL] }).exemptBecause, KEEP_OPEN_LABEL);
+  assert.equal(exempt({ baseRef: 'release-4.0' }).exemptBecause, 'targets release-4.0');
+  assert.equal(exempt({ assigneeCount: 1 }).section, 'inactive');
+  assert.equal(exempt({ author: { login: 'Joibel', type: 'User' }, authorAssociation: 'MEMBER' }).section, 'inactive');
+  assert.equal(exempt({ reviewDecision: 'APPROVED' }).section, 'inactive', 'approval does not protect a PR');
 });
 
-test('unknown mergeability decides nothing: pending, and the label is left as it is', () => {
-  for (const labels of [[], [INACTIVE_LABEL]]) {
-    const a = assess(pr({ mergeable: 'UNKNOWN', labels }), ctx);
-    assert.equal(a.section, 'pending');
-    assert.equal(labelChange(a), null);
-  }
-  // another reason to wait on the author still counts
-  assert.equal(assess(pr({ mergeable: 'UNKNOWN', isDraft: true }), ctx).section, 'inactive');
+test('a PR that does not fix a linked issue needs a maintainer instead', () => {
+  assert.equal(assess(quietDraft({ linkedIssues: [] }), ctx()).section, 'needs-maintainer');
 });
 
-test('a PR with checks still running keeps its label', () => {
-  assert.equal(labelChange(assess(pr({ checkRuns: [run('Lint', null, 'in_progress')], labels: [INACTIVE_LABEL] }), ctx)), null);
+// --- the label ---
+
+test('an inactive PR gets the label at 28 days waiting, not before', () => {
+  assert.equal(labelChange(assess(quietDraft({ lastAuthorActivity: daysAgo(STALE_AFTER_DAYS - 1) }), ctx())), null);
+  assert.equal(labelChange(assess(quietDraft({ lastAuthorActivity: daysAgo(STALE_AFTER_DAYS) }), ctx())), 'add');
 });
 
-test('a PR waiting on its author with no linked issue needs a maintainer', () => {
-  assert.equal(assess(pr({ isDraft: true, linkedIssues: [] }), ctx).section, 'needs-maintainer');
+test('an inactive PR keeps a label it already has, even under 28 days (warned under the old rules)', () => {
+  const a = assess(quietDraft({ lastAuthorActivity: daysAgo(20), labels: [STALE_LABEL], labelEvents: [{ label: STALE_LABEL, at: daysAgo(5), byBot: true }] }), ctx());
+  assert.equal(a.section, 'inactive');
+  assert.equal(labelChange(a), null);
 });
 
-test('exemptions win over the missing-issue rule, in a fixed order', () => {
-  const blocked = { mergeable: 'CONFLICTING', linkedIssues: [] as number[] };
-  const cases: Array<[Partial<PrFacts>, string]> = [
-    [{ labels: [KEEP_OPEN_LABEL], assigneeCount: 1 }, KEEP_OPEN_LABEL],
-    [{ baseRef: 'release-4.1', assigneeCount: 1 }, 'targets release-4.1'],
-    [{ author: { login: 'BlkPerl', type: 'User' }, assigneeCount: 1 }, 'OWNERS member'],
-    [{ assigneeCount: 1 }, 'assigned'],
+test('a stale label a person added is kept; one a bot added, or of unknown origin, follows the rules', () => {
+  const healthy = (byBot: boolean | null) =>
+    labelChange(assess(pr({ labels: [STALE_LABEL], labelEvents: byBot === null ? [] : [{ label: STALE_LABEL, at: daysAgo(3), byBot }] }), ctx()));
+  assert.equal(healthy(false), null);
+  assert.equal(healthy(true), 'remove');
+  assert.equal(healthy(null), 'remove');
+  const events = [{ label: STALE_LABEL, at: daysAgo(9), byBot: true }, { label: STALE_LABEL, at: daysAgo(3), byBot: false }];
+  assert.equal(labelChange(assess(pr({ labels: [STALE_LABEL], labelEvents: events }), ctx())), null, 'the latest event decides');
+  assert.equal(labelChange(assess(pr({ labels: [STALE_LABEL], labelEvents: [{ label: 'area/ui', at: daysAgo(3), byBot: false }] }), ctx())), 'remove');
+});
+
+test('exempt and unlinked PRs lose a bot label', () => {
+  assert.equal(labelChange(assess(quietDraft({ labels: [STALE_LABEL, KEEP_OPEN_LABEL] }), ctx())), 'remove');
+  assert.equal(labelChange(assess(quietDraft({ linkedIssues: [], labels: [STALE_LABEL] }), ctx())), 'remove');
+});
+
+// --- warnings ---
+
+test('the warning is posted once per spell of waiting', () => {
+  const warn = (over: Partial<PrFacts>, state: State = emptyState()) => {
+    const a = assess(quietDraft(over), ctx(state));
+    return needsWarning(a, state);
+  };
+  assert.equal(warn({}), true);
+  // the bot labelled it since the PR started waiting: already warned
+  assert.equal(warn({ labelEvents: [{ label: STALE_LABEL, at: daysAgo(10), byBot: true }] }), false);
+  // labelled before the PR started waiting this time: a new spell
+  assert.equal(warn({ labelEvents: [{ label: STALE_LABEL, at: daysAgo(50), byBot: true }] }), true);
+  // a person's label is not a warning
+  assert.equal(warn({ labelEvents: [{ label: STALE_LABEL, at: daysAgo(10), byBot: false }] }), true);
+  // a warning remembered in the state counts, even if the label never went on
+  assert.equal(warn({}, { v: 1, seen: {}, warned: { 1: iso(10) } }), false);
+  assert.equal(warn({}, { v: 1, seen: {}, warned: { 1: iso(50) } }), true);
+  // reopening starts a new spell
+  assert.equal(warn({ lastReopened: daysAgo(30), labelEvents: [{ label: STALE_LABEL, at: daysAgo(35), byBot: true }] }), true);
+});
+
+test('plan caps warnings per run, longest waiting first; silent re-labels are not capped', () => {
+  const many = Array.from({ length: MAX_WARNINGS_PER_RUN + 3 }, (_, i) => assess(quietDraft({ number: 100 + i, lastAuthorActivity: daysAgo(30 + i) }), ctx()));
+  const relabel = assess(quietDraft({ number: 7, lastAuthorActivity: daysAgo(29), labelEvents: [{ label: STALE_LABEL, at: daysAgo(2), byBot: true }] }), ctx());
+  const healthy = assess(pr({ number: 8, labels: [STALE_LABEL] }), ctx());
+  const p = plan([...many, relabel, healthy], emptyState());
+  assert.equal(p.add.filter((x) => x.warn).length, MAX_WARNINGS_PER_RUN);
+  assert.deepEqual(p.add.filter((x) => x.warn).map((x) => x.a.pr.number).slice(0, 2), [112, 111], 'longest waiting first');
+  assert.deepEqual(p.queued.map((a) => a.pr.number), [102, 101, 100]);
+  assert.ok(p.add.some((x) => x.a.pr.number === 7 && !x.warn));
+  assert.deepEqual(p.remove.map((a) => a.pr.number), [8]);
+});
+
+// --- memory ---
+
+test('nextState records first sightings, keeps them, forgets cleared blockers and closed PRs', () => {
+  const prev: State = { v: 1, seen: { 1: { conflict: iso(9) }, 2: { checks: iso(9) }, 3: { conflict: iso(9) }, 99: { conflict: iso(9) } }, warned: { 1: iso(1), 99: iso(1) } };
+  const failingLint = [run('Lint', 'failure'), run('Codegen', 'success'), run('DCO', 'success', 'completed', 'dco')];
+  const as = [
+    assess(pr({ number: 1, mergeable: 'CONFLICTING', checkRuns: failingLint }), ctx(prev)), // conflict kept, checks new
+    assess(pr({ number: 2 }), ctx(prev)), // checks cleared
+    assess(pr({ number: 3, mergeable: 'UNKNOWN' }), ctx(prev)), // can't tell: kept
+    assess(pr({ number: 4, isDraft: true }), ctx(prev)), // warned now
   ];
-  for (const [over, why] of cases) {
-    const a = assess(pr({ ...blocked, ...over }), ctx);
-    assert.equal(a.section, 'exempt', why);
-    assert.equal(a.exemptBecause, why);
-  }
+  const next = nextState(prev, as, NOW, [4]);
+  assert.deepEqual(next.seen, { 1: { conflict: iso(9), checks: '2026-12-13' }, 3: { conflict: iso(9) } });
+  assert.deepEqual(next.warned, { 1: iso(1), 4: NOW.toISOString() });
 });
 
-// --- labels ---
-
-test('labelChange adds only when missing and removes only when present', () => {
-  const inactive = assess(pr({ isDraft: true }), ctx);
-  assert.equal(labelChange(inactive), 'add');
-  assert.equal(labelChange({ ...inactive, pr: { ...inactive.pr, labels: [INACTIVE_LABEL] } }), null);
-
-  const healthy = assess(pr({ labels: [INACTIVE_LABEL] }), ctx);
-  assert.equal(labelChange(healthy), 'remove');
-  assert.equal(labelChange(assess(pr(), ctx)), null);
+test('a draft a maintainer made of a long-idle PR waits from the conversion', () => {
+  const a = assess(quietDraft({ lastAuthorActivity: daysAgo(60), lastConvertedToDraft: daysAgo(2) }), ctx());
+  assert.equal(a.waitingDays, 2);
+  assert.equal(assess(quietDraft({ lastAuthorActivity: daysAgo(10), lastConvertedToDraft: daysAgo(30) }), ctx()).waitingDays, 10);
 });
 
-test('exempt and unlinked PRs lose the label', () => {
-  assert.equal(labelChange(assess(pr({ isDraft: true, assigneeCount: 1, labels: [INACTIVE_LABEL] }), ctx)), 'remove');
-  assert.equal(labelChange(assess(pr({ isDraft: true, linkedIssues: [], labels: [INACTIVE_LABEL] }), ctx)), 'remove');
+test('a warning is remembered through a pending day, and forgotten once the author acts', () => {
+  const prev: State = { v: 1, seen: {}, warned: { 1: iso(1), 2: iso(1) } };
+  const pending = assess(pr({ number: 1, mergeable: 'UNKNOWN' }), ctx(prev));
+  const acted = assess(pr({ number: 2, lastAuthorActivity: daysAgo(0) }), ctx(prev));
+  assert.deepEqual(Object.keys(nextState(prev, [pending, acted], NOW).warned), ['1']);
 });
 
-test('idleDays counts whole days since the author last acted', () => {
-  assert.equal(idleDays(pr({ lastAuthorActivity: new Date(daysAgo(3).getTime() - 1000) }), NOW), 3);
+test('nextState keeps a failing-check date while the checks re-run', () => {
+  const prev = seen(5, { checks: iso(9) });
+  const a = assess(pr({ number: 5, mergeable: 'CONFLICTING', checkRuns: [run('Lint', null, 'in_progress')] }), ctx(prev));
+  assert.equal(nextState(prev, [a], NOW).seen['5'].checks, iso(9));
 });

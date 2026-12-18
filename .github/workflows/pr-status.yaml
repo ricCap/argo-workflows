@@ -1,24 +1,30 @@
 name: PR Status
 
-# Daily job: labels open PRs that have waited on their author for 14 days
-# with problem/inactive (stale.yaml then marks them stale after 14 more quiet
-# days and closes them 14 days after that) and rewrites the pinned "PR Status Report" issue.
+# Daily job: marks open PRs that have waited on their author for 28 days
+# with problem/stale and a warning comment (stale.yaml closes them 14 days
+# later) and rewrites the pinned "PR Status Report" issue.
 # The logic is the local composite action .github/actions/pr-status/; see
-# its README.md for the rules, security model and tuning.
+# its README.md for the rules, security model, enabling and undoing it.
 #
 # Security: this runs with write permissions from the default branch's
 # workflow definition. It must NEVER check out or execute PR-head code, and
 # PR-controlled strings (titles, labels, logins) are only handled as data.
 
-# DISABLED until the maintainers agree on the rules and label names. To
-# enable, replace `workflow_call` with the commented triggers below.
-# `workflow_call` is only a placeholder that keeps this file a valid
-# workflow: nothing in this repository calls it, so it never runs.
 on:
-  workflow_call:
-  # schedule:
-  #   - cron: '0 3 * * *' # daily at 03:00 UTC, after stale.yaml's 02:00 run
-  # workflow_dispatch:
+  schedule:
+    # Daily at 01:00 UTC, before stale.yaml's 02:00 run: a label added today
+    # is then 14 days old at that run 14 days later, so the PR closes on day 42.
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Change no PR; only update the status issue
+        type: boolean
+        default: true
+      cleanup:
+        description: Only remove problem/stale wherever a bot added it (to undo the job)
+        type: boolean
+        default: false
 
 permissions: {} # default deny; the job grants the minimum it needs
 
@@ -36,8 +42,9 @@ jobs:
     runs-on: ubuntu-26.04
     permissions:
       contents: read # checkout of the default branch (scripts, OWNERS, check config)
-      pull-requests: write # add and remove problem/inactive
+      pull-requests: write # add and remove problem/stale, post the warning
       issues: write # create and edit the status issue
+      checks: read # the check runs on each PR's head commit
     steps:
       - name: Harden the runner (Audit all outbound calls)
         if: ${{ vars.disable_harden_runner != 'true' }}
@@ -55,6 +62,9 @@ jobs:
       - name: Label PRs and update the status issue
         uses: ./.github/actions/pr-status
         with:
-          # "true" writes the label changes and the issue body to the job
-          # summary instead of labelling PRs and editing the issue.
-          dry-run: "false"
+          # DRY RUN until the maintainers have checked its decisions for a
+          # few days: scheduled runs change no PR, they only update the
+          # status issue with the label changes they would make. To enable,
+          # change the fallback below to 'false' (see README.md, Enabling).
+          dry-run: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || 'true' }}
+          cleanup: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.cleanup) || 'false' }}

@@ -7,28 +7,43 @@
 // "mentioned this" event to that PR on every edit, which would also count as
 // activity for stale.yaml. PR and issue links go through redirect.github.com,
 // as Renovate's Dependency Dashboard does, and '#' in titles is broken up.
+//
+// The body also carries the job's memory (see State in types.ts) in a hidden
+// HTML comment at the end.
 
-import { INACTIVE_AFTER_DAYS, INACTIVE_LABEL, KEEP_OPEN_LABEL, TEST_FAILURE_IDLE_DAYS } from './classify.ts';
-import type { Assessment, Section } from './types.ts';
+import { INACTIVE_AFTER_DAYS, KEEP_OPEN_LABEL, MAX_WARNINGS_PER_RUN, STALE_AFTER_DAYS, STALE_DAYS, STALE_LABEL, emptyState, lastStaleLabel } from './classify.ts';
+import type { Plan } from './classify.ts';
+import type { Assessment, Section, State } from './types.ts';
 
 export const MARKER = '<!-- pr-status-report -->';
+// Marks the job's warning comments.
+export const WARNING_MARKER = '<!-- pr-status-warning -->';
+const STATE_PREFIX = '<!-- pr-status-state ';
+const STATE_SUFFIX = ' -->';
 export const TITLE = 'PR Status Report';
 // GitHub refuses issue bodies over 65536 characters.
 export const MAX_BODY = 65000;
 
-const STALE_DAYS = 14; // stale.yaml: days-before-stale, then days-before-close
 const TITLE_MAX = 80;
 const ZWSP = '​';
 
+// Makes a PR-controlled string (a title, a login, a label) inert inside a
+// Markdown table cell: no table breaks, no HTML, no links or images, no
+// mentions, and nothing GitHub turns into a reference to another PR or issue.
 export function escapeCell(text: string): string {
   return text
     .replace(/\\/g, '\\\\')
+    .replace(/&/g, '&amp;') // so '&commat;' can't become an '@'
     .replace(/\|/g, '\\|')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/[\r\n]+/g, ' ')
+    .replace(/([[\]!`*_~])/g, '\\$1') // no links, images, code spans or emphasis
     .replace(/@/g, `@${ZWSP}`)
-    .replace(/#/g, `#${ZWSP}`);
+    .replace(/#/g, `#${ZWSP}`)
+    .replace(/\b(GH)-(?=\d)/gi, `$1${ZWSP}-`) // GH-123 is an issue reference
+    .replace(/:\/\//g, `:${ZWSP}//`) // no autolinked URLs
+    .replace(/\bwww\./gi, (m) => `${m.slice(0, 3)}${ZWSP}.`);
 }
 
 function shortTitle(title: string): string {
@@ -73,7 +88,7 @@ const AGE_BANDS: AgeBand[] = [
 ];
 
 function band(days: number): AgeBand {
-  return AGE_BANDS.find((b) => days >= b.min)!;
+  return AGE_BANDS.find((b) => days >= b.min) ?? AGE_BANDS[AGE_BANDS.length - 1];
 }
 
 export function humanAge(days: number): string {
@@ -83,8 +98,8 @@ export function humanAge(days: number): string {
   return `${(days / 365).toFixed(1)}\u00a0y`;
 }
 
-function idle(a: Assessment): string {
-  return `${band(a.idleDays).dot}\u00a0${humanAge(a.idleDays)}`;
+function age(days: number): string {
+  return `${band(days).dot}\u00a0${humanAge(Math.max(0, days))}`;
 }
 
 function date(d: Date): string {
@@ -131,44 +146,126 @@ function table(rows: Assessment[], cols: Column[], limit: number): string {
 // Rows shown per table (per age group for "awaiting review"). When the body
 // is too big for GitHub, the collapsed, least actionable tables are cut first
 // and the ones that ask a maintainer to act last.
-type Limits = Record<'ready' | 'awaiting' | 'review' | 'inactive' | 'exempt', number>;
-const ALL: Limits = { ready: Infinity, awaiting: Infinity, review: Infinity, inactive: Infinity, exempt: Infinity };
+type Limits = Record<'ready' | 'awaiting' | 'review' | 'inactive' | 'changes' | 'exempt', number>;
+const ALL: Limits = { ready: Infinity, awaiting: Infinity, review: Infinity, inactive: Infinity, changes: Infinity, exempt: Infinity };
 export const TRIM_STEPS: Limits[] = [
   ALL,
   { ...ALL, exempt: 10 },
   { ...ALL, exempt: 10, inactive: 25 },
-  { ...ALL, exempt: 0, inactive: 10 },
-  { ...ALL, exempt: 0, inactive: 0, awaiting: 50 },
-  { ...ALL, exempt: 0, inactive: 0, awaiting: 25 },
-  { ready: 25, awaiting: 10, review: 50, inactive: 0, exempt: 0 },
-  { ready: 10, awaiting: 10, review: 10, inactive: 0, exempt: 0 },
+  { ...ALL, exempt: 0, inactive: 10, changes: 50 },
+  { ...ALL, exempt: 0, inactive: 0, changes: 25, awaiting: 50 },
+  { ...ALL, exempt: 0, inactive: 0, changes: 25, awaiting: 25 },
+  { ready: 25, awaiting: 10, review: 50, inactive: 0, changes: 10, exempt: 0 },
+  { ready: 10, awaiting: 10, review: 10, inactive: 0, changes: 10, exempt: 0 },
+  { ready: 0, awaiting: 0, review: 0, inactive: 0, changes: 0, exempt: 0 },
 ];
 
-const oldestFirst = (a: Assessment, b: Assessment) => b.idleDays - a.idleDays || a.pr.number - b.pr.number;
+// The comment posted with the stale label. No mentions (the author is
+// notified anyway, as the PR's author) and no cross-references; nothing in it
+// comes from the PR except check names from checks.config.json.
+export function staleWarning(a: Assessment): string {
+  const since = a.blockedSince ?? new Date();
+  return [
+    WARNING_MARKER,
+    `This PR has been waiting on its author since ${date(since)} (${a.waitingDays} days): ${a.blockers.map((b) => b.text).join('; ')}.`,
+    '',
+    `It will be closed in ${STALE_DAYS} days unless the author pushes a change or comments here. Once closed, the author can comment \`/reopen\` to reopen it.`,
+  ].join('\n');
+}
 
-export function renderReport(assessments: Assessment[], repo: string, now: Date): string {
-  const by = (s: Section) => assessments.filter((a) => a.section === s).sort(oldestFirst);
-  const ready = by('ready');
-  const awaiting = by('awaiting-review');
-  const review = by('needs-maintainer');
-  const inactive = by('inactive');
-  const exempt = by('exempt');
+// The job's memory, hidden in the status issue's body. Anything that is not
+// a well-formed state (no block, an edited one) reads as empty: the job then
+// counts every blocker from today, which only ever delays a warning.
+const DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d{3})?Z)?$/;
+
+export function parseState(body: string | null | undefined, now = new Date()): State {
+  if (!body) return emptyState();
+  const start = body.lastIndexOf(STATE_PREFIX);
+  if (start < 0) return emptyState();
+  const end = body.indexOf(STATE_SUFFIX, start + STATE_PREFIX.length);
+  if (end < 0) return emptyState();
+  try {
+    const s = JSON.parse(body.slice(start + STATE_PREFIX.length, end)) as State;
+    // PR numbers to dates in our own format, none in the future: a date
+    // edited in could otherwise fire or suppress a warning.
+    const isDate = (v: unknown) => typeof v === 'string' && DATE.test(v) && !(Date.parse(v) > now.getTime());
+    const isMap = (o: unknown, ok: (k: string, v: unknown) => boolean) =>
+      typeof o === 'object' && o !== null && !Array.isArray(o) && Object.entries(o).every(([k, v]) => ok(k, v));
+    const isPr = (k: string) => /^\d+$/.test(k);
+    if (
+      s?.v !== 1 ||
+      typeof s.seen !== 'object' || s.seen === null ||
+      !isMap(s.seen, (k, v) => isPr(k) && isMap(v, (kind, d) => (kind === 'conflict' || kind === 'checks') && isDate(d))) ||
+      !isMap(s.warned, (k, v) => isPr(k) && isDate(v))
+    ) {
+      return emptyState();
+    }
+    return s;
+  } catch {
+    return emptyState();
+  }
+}
+
+function stateBlock(state: State): string {
+  // Only digits, dates and fixed keys: the JSON can't contain '-->'.
+  return `${STATE_PREFIX}${JSON.stringify(state)}${STATE_SUFFIX}`;
+}
+
+const longestIdleFirst = (a: Assessment, b: Assessment) => b.idleDays - a.idleDays || a.pr.number - b.pr.number;
+const longestWaitingFirst = (a: Assessment, b: Assessment) => b.waitingDays - a.waitingDays || a.pr.number - b.pr.number;
+
+export interface RenderOptions {
+  // This run's label changes, listed so maintainers can check them.
+  plan?: Plan;
+  // Nothing was written to PRs: the label changes are what would happen.
+  dryRun?: boolean;
+  // Saved at the end of the body.
+  state?: State;
+}
+
+export function renderReport(assessments: Assessment[], repo: string, now: Date, opts: RenderOptions = {}): string {
+  const plan = opts.plan ?? { add: [], remove: [], queued: [] };
+  const queued = new Set(plan.queued.map((a) => a.pr.number));
+  const by = (s: Section, order: (a: Assessment, b: Assessment) => number) => assessments.filter((a) => a.section === s).sort(order);
+  const ready = by('ready', longestIdleFirst);
+  const awaiting = by('awaiting-review', longestIdleFirst);
+  const review = by('needs-maintainer', longestWaitingFirst);
+  const inactive = by('inactive', longestWaitingFirst);
+  const exempt = by('exempt', longestWaitingFirst);
+  // Every open PR stale.yaml will close, however it got the label. It never
+  // closes a PR labelled keep-open.
+  const closing = assessments.filter((a) => a.pr.labels.includes(STALE_LABEL) && !a.pr.labels.includes(KEEP_OPEN_LABEL)).length;
 
   const pr: Column = { header: 'PR', cell: (a) => prLink(repo, a.pr.number) };
   const title: Column = { header: 'Title', cell: (a) => shortTitle(a.pr.title) };
   const by_: Column = { header: 'Author', cell: author };
   const area: Column = { header: 'Area', cell: areas };
-  const idleCol: Column = { header: 'Idle', align: 'right', cell: idle };
-  const note: Column = { header: 'Note', cell: (a) => (a.testsFailing && !a.waitingOnAuthor.some((w) => w.startsWith('tests')) ? '<sub>unit/E2E failing</sub>' : '') };
+  const idleCol: Column = { header: 'Idle', align: 'right', cell: (a) => age(a.idleDays) };
+  const waitingCol: Column = { header: 'Waiting', align: 'right', cell: (a) => age(a.waitingDays) };
+  const note: Column = {
+    header: 'Note',
+    cell: (a) =>
+      [a.pr.ciAwaitingApproval ? '<sub>CI awaiting approval</sub>' : '', a.testsFailing ? '<sub>unit/E2E failing</sub>' : ''].filter(Boolean).join(' '),
+  };
   const fixes: Column = { header: 'Fixes', cell: (a) => issueLinks(repo, a.pr.linkedIssues) };
-  const why: Column = { header: 'Waiting on author', cell: (a) => tags(a.waitingOnAuthor) };
+  const why: Column = { header: 'Waiting on author', cell: (a) => tags(a.blockers.map((b) => b.text)) };
   const next: Column = {
     header: 'Next',
     cell: (a) => {
-      const when = date(addDays(a.pr.updatedAt, STALE_DAYS));
-      return a.pr.labels.includes('problem/stale') ? `🔒 closes ≈ ${when}` : `💤 stale ≈ ${when}`;
+      if (a.pr.labels.includes(STALE_LABEL)) {
+        return `🔒 closes ≈ ${date(addDays(lastStaleLabel(a.pr)?.at ?? a.pr.updatedAt, STALE_DAYS))}`;
+      }
+      if (queued.has(a.pr.number)) return '⚠️ warned in a later run (daily cap)';
+      const warn = addDays(a.blockedSince ?? now, STALE_AFTER_DAYS);
+      return `⚠️ warned ≈ ${warn > now ? date(warn) : 'next run'}`;
     },
   };
+  const verb = opts.dryRun ? { add: 'would warn and label', readd: 'would label again', remove: 'would remove the label', queued: 'would warn in a later run' } : { add: 'warned and labelled', readd: 'labelled again', remove: 'removed the label', queued: 'warn in a later run' };
+  const changes = [
+    ...plan.add.map(({ a, warn }) => `- ${prLink(repo, a.pr.number)} ${warn ? verb.add : verb.readd}: ${tags(a.blockers.map((b) => b.text))}, waiting ${a.waitingDays} days`),
+    ...plan.remove.map((a) => `- ${prLink(repo, a.pr.number)} ${verb.remove}: ${a.blockers.length > 0 ? `now ${a.section}` : 'no longer waiting on its author'}`),
+    ...plan.queued.map((a) => `- ${prLink(repo, a.pr.number)} ${verb.queued} (at most ${MAX_WARNINGS_PER_RUN} a day)`),
+  ];
   const exemptCol: Column = { header: 'Exempt because', cell: (a) => `\`${escapeCell(a.exemptBecause ?? '')}\`` };
 
   const render = (limit: Limits) => {
@@ -181,19 +278,25 @@ export function renderReport(assessments: Assessment[], repo: string, now: Date)
         badge('Ready to merge', ready.length, 'brightgreen'),
         badge('Awaiting review', awaiting.length, 'blue'),
         badge('Needs a maintainer', review.length, 'orange'),
-        badge('Inactive', inactive.length, 'lightgrey', labelSearch(repo, INACTIVE_LABEL)),
+        badge('Inactive', inactive.length, 'lightgrey'),
+        badge('Closing', closing, 'red', labelSearch(repo, STALE_LABEL)),
         badge('Exempt', exempt.length, 'inactive'),
       ].join(' '),
       '',
       '> [!NOTE]',
       `> Daily status of open pull requests, rewritten by the [PR status workflow](https://github.com/${repo}/blob/main/.github/workflows/pr-status.yaml). Read-only: no bot reads comments here. Bots' PRs are left out. Updated **${date(now)}**.`,
+      ...(opts.dryRun
+        ? ['', '> [!WARNING]', '> **Dry run.** No labels or comments are added to PRs yet: the label changes below are what the job would do. Please report any PR it would warn wrongly.']
+        : []),
       '',
       '<details><summary><b>How PRs are closed</b></summary>',
       '',
-      `1. PRs that have been **waiting on their author for ${INACTIVE_AFTER_DAYS} days** get the \`${INACTIVE_LABEL}\` label. Waiting on the author means: a draft, a merge conflict, changes requested with no reply since, a failing lint/codegen/UI/build/docs/title/feature/DCO check, or failing unit/E2E tests with the author idle for ${TEST_FAILURE_IDLE_DAYS}+ days.`,
-      `2. The [stale workflow](https://github.com/${repo}/blob/main/.github/workflows/stale.yaml) marks a labelled PR \`problem/stale\` after ${STALE_DAYS} more days without updates and closes it ${STALE_DAYS} days after that: about ${INACTIVE_AFTER_DAYS + STALE_DAYS} and ${INACTIVE_AFTER_DAYS + 2 * STALE_DAYS} days after the author went quiet. Any push or comment pushes those dates back.`,
-      '3. The author of a closed PR can comment `/reopen` to reopen it.',
-      `4. **Never labelled:** PRs that don't fix a linked issue (they wait for a maintainer below), PRs by OWNERS members, PRs that don't target \`main\`, assigned PRs, and PRs labelled \`${KEEP_OPEN_LABEL}\`.`,
+      '1. A PR is **waiting on its author** while it is a draft, has a merge conflict, has changes requested by an OWNERS member with no reply or push since, or fails a covered check (lint, codegen, UI, build, docs, title, feature file, DCO). Failing unit or E2E tests never count.',
+      "2. The clock starts when the PR started waiting on its author: the review's time for changes requested, the first day this job saw a conflict or a failing check, or the author's last activity for a draft. Any push, comment or review by the author, and reopening the PR, starts it again.",
+      `3. After **${INACTIVE_AFTER_DAYS} days** it is listed below. After **${STALE_AFTER_DAYS} days** it gets \`${STALE_LABEL}\` and a warning comment (at most ${MAX_WARNINGS_PER_RUN} a day, longest waiting first).`,
+      `4. The [stale workflow](https://github.com/${repo}/blob/main/.github/workflows/stale.yaml) closes it **${STALE_DAYS} days later**, unless the PR is updated. The author can comment \`/reopen\` to reopen it.`,
+      `5. **Never closed automatically:** PRs that don't fix a linked issue (they wait for a maintainer below), PRs that don't target \`main\`, and PRs labelled \`${KEEP_OPEN_LABEL}\`.`,
+      `6. To close any other PR in ${STALE_DAYS} days, a maintainer comments why and **then** adds \`${STALE_LABEL}\`: a comment after the label cancels it. The job never removes a label a person added.`,
       '',
       '</details>',
       '',
@@ -205,7 +308,7 @@ export function renderReport(assessments: Assessment[], repo: string, now: Date)
       '',
       `## 👀 Awaiting review (${awaiting.length})`,
       '',
-      `Covered checks green, no merge conflict, **no assignee and no review yet from an [OWNERS](https://github.com/${repo}/blob/main/OWNERS) owner or approver**. Assign yourself to take one off this list.`,
+      `Covered checks green, no merge conflict, **no assignee and no review yet from an [OWNERS](https://github.com/${repo}/blob/main/OWNERS) owner or approver**. Assigning someone takes a PR off this list.`,
       ''
     );
     let first = true;
@@ -228,15 +331,22 @@ export function renderReport(assessments: Assessment[], repo: string, now: Date)
       `## 🧑‍⚖️ Needs a maintainer before closing (${review.length})`,
       '',
       '> [!IMPORTANT]',
-      `> Waiting on their author, but they don't fix a linked issue, so they are **never closed automatically**. Close it, ask the author to link an issue, or add \`${KEEP_OPEN_LABEL}\`.`,
+      `> Waiting on their author for ${INACTIVE_AFTER_DAYS}+ days, but they don't fix a linked issue, so they are **never closed automatically**. Close it, ask the author to link an issue, comment and add \`${STALE_LABEL}\` to close it in ${STALE_DAYS} days, or add \`${KEEP_OPEN_LABEL}\`.`,
       '',
-      table(review, [pr, title, by_, area, idleCol, why], limit.review),
+      table(review, [pr, title, by_, area, waitingCol, why], limit.review),
       '',
       `<details><summary><h2>💤 Inactive (${inactive.length})</h2></summary>`,
       '',
-      `Labelled \`${INACTIVE_LABEL}\`: they fix a linked issue and are waiting on their author. "Next" is when the stale workflow acts if nothing changes.`,
+      `They fix a linked issue and have waited on their author for ${INACTIVE_AFTER_DAYS}+ days. "Next" is when they are warned and labelled \`${STALE_LABEL}\`, or closed, if nothing changes.`,
       '',
-      table(inactive, [pr, title, idleCol, why, fixes, next], limit.inactive),
+      table(inactive, [pr, title, waitingCol, why, fixes, next], limit.inactive),
+      '',
+      '</details>',
+      '',
+      `<details><summary><h2>🏷️ Label changes ${opts.dryRun ? 'this run would make' : 'this run'} (${changes.length})</h2></summary>`,
+      '',
+      changes.length === 0 ? '_None._' : changes.slice(0, limit.changes).join('\n'),
+      ...(changes.length > limit.changes ? ['', `<sub>…and ${changes.length - limit.changes} more, left out to keep this issue under GitHub's size limit.</sub>`] : []),
       '',
       '</details>',
       '',
@@ -244,13 +354,14 @@ export function renderReport(assessments: Assessment[], repo: string, now: Date)
       '',
       'Waiting on their author, but never labelled or closed.',
       '',
-      table(exempt, [pr, title, by_, idleCol, exemptCol, why], limit.exempt),
+      table(exempt, [pr, title, by_, waitingCol, exemptCol, why], limit.exempt),
       '',
       '</details>',
       '',
       '---',
       '',
-      `<sub>Idle: time since the author's last commit, comment or review. ${AGE_BANDS.map((b) => `${b.dot} ${b.label}`).join(' · ')} · 🆕 first-time contributor</sub>`
+      `<sub>Idle: time since the author's last push, comment or review. Waiting: time since the PR started waiting on its author. ${AGE_BANDS.map((b) => `${b.dot} ${b.label}`).join(' · ')} · 🆕 first-time contributor</sub>`,
+      ...(opts.state ? ['', stateBlock(opts.state)] : [])
     );
     return out.join('\n');
   };
@@ -258,6 +369,12 @@ export function renderReport(assessments: Assessment[], repo: string, now: Date)
   for (const limits of TRIM_STEPS) {
     const body = render(limits);
     if (body.length <= MAX_BODY) return body;
+  }
+  // Still too big: the state alone is. Keep the warnings, which stop a PR
+  // being warned twice, and forget the first sightings, which only delays
+  // warnings (they count from today again).
+  if (opts.state) {
+    return renderReport(assessments, repo, now, { ...opts, state: { ...opts.state, seen: {} } });
   }
   return render(TRIM_STEPS[TRIM_STEPS.length - 1]);
 }
