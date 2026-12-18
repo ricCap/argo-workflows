@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MARKER, MAX_BODY, escapeCell, humanAge, renderReport } from '../report.ts';
-import type { Assessment, PrFacts, Section } from '../types.ts';
+import { emptyState } from '../classify.ts';
+import { MARKER, MAX_BODY, WARNING_MARKER, escapeCell, humanAge, parseState, renderReport, staleWarning } from '../report.ts';
+import type { Assessment, Blocker, PrFacts, Section, State } from '../types.ts';
 
 const NOW = new Date('2026-12-13T00:00:00Z');
+const daysAgo = (n: number) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000);
+const DRAFT: Blocker = { kind: 'draft', text: 'draft', since: daysAgo(30) };
 
 function a(section: Section, over: Partial<PrFacts> = {}, extra: Partial<Assessment> = {}): Assessment {
   const pr: PrFacts = {
@@ -19,33 +22,64 @@ function a(section: Section, over: Partial<PrFacts> = {}, extra: Partial<Assessm
     labels: [],
     linkedIssues: [5],
     checkRuns: [],
+    ciAwaitingApproval: false,
     createdAt: NOW,
     updatedAt: new Date('2026-12-01T00:00:00Z'),
     lastAuthorActivity: NOW,
-    lastChangesRequested: null,
+    changesRequested: [],
     reviewers: [],
+    labelEvents: [],
+    lastReopened: null,
+    lastConvertedToDraft: null,
     ...over,
   };
-  return { pr, section, waitingOnAuthor: [], exemptBecause: null, testsFailing: false, idleDays: 3, ...extra };
+  const waiting = ['inactive', 'needs-maintainer', 'exempt', 'with-author'].includes(section);
+  return {
+    pr,
+    section,
+    blockers: waiting ? [DRAFT] : [],
+    blockedSince: waiting ? daysAgo(30) : null,
+    waitingDays: waiting ? 30 : 0,
+    exemptBecause: null,
+    testsFailing: false,
+    checksPending: false,
+    idleDays: 3,
+    ...extra,
+  };
 }
 
-test('escapeCell breaks mentions, references and table syntax', () => {
+test('escapeCell breaks mentions, references, links, HTML and table syntax', () => {
   assert.equal(escapeCell('a|b <x> @bob #12\nnext'), 'a\\|b &lt;x&gt; @​bob #​12 next');
+  assert.equal(escapeCell('&commat;bob &#35;1'), '&amp;commat;bob &amp;#​35;1');
+  assert.equal(escapeCell('[x](https://evil) ![i](u) `c` *e*'), '\\[x\\](https:​//evil) \\!\\[i\\](u) \\`c\\` \\*e\\*');
+  assert.equal(escapeCell('see GH-123 and www.x.io'), 'see GH​-123 and www​.x.io');
 });
 
 test('the report never mentions authors and links PRs without cross-referencing them', () => {
-  const body = renderReport([a('awaiting-review', { title: 'fix: Fixes #99 for @carol' })], 'org/repo', NOW);
+  const body = renderReport([a('awaiting-review', { title: 'fix: Fixes #99 for @carol, see GH-7 https://github.com/o/r/pull/1' })], 'org/repo', NOW);
   assert.ok(body.startsWith(MARKER));
   assert.ok(!/(^|[^​\w])@\w/.test(body), 'no @-mention');
   assert.ok(!/(^|[\s(])#\d/.test(body), 'no bare #123 reference');
+  assert.ok(!/GH-\d/.test(body), 'no GH-123 reference');
   assert.doesNotMatch(body, /(?<!redirect\.)github\.com\/org\/repo\/pull\//, 'no direct PR link');
+  assert.doesNotMatch(body, /https:\/\/github\.com\/o\/r\/pull\/1/, 'no autolinked URL from the title');
   assert.ok(body.includes('[`#10`](https://redirect.github.com/org/repo/pull/10)'));
   assert.ok(body.includes('[`#5`](https://redirect.github.com/org/repo/issues/5)'));
 });
 
-test('each section lists only its own PRs, and bots and in-review PRs are left out', () => {
+test('each section lists only its own PRs, and bots, in-review and with-author PRs are left out', () => {
   const body = renderReport(
-    [a('ready', { number: 1 }), a('awaiting-review', { number: 2 }), a('needs-maintainer', { number: 4 }), a('inactive', { number: 5 }), a('exempt', { number: 6 }, { exemptBecause: 'assigned' }), a('bot', { number: 7 }), a('in-review', { number: 8 })],
+    [
+      a('ready', { number: 1 }),
+      a('awaiting-review', { number: 2 }),
+      a('needs-maintainer', { number: 4 }),
+      a('inactive', { number: 5 }),
+      a('exempt', { number: 6 }, { exemptBecause: 'lifecycle/keep-open' }),
+      a('bot', { number: 7 }),
+      a('in-review', { number: 8 }),
+      a('with-author', { number: 9 }),
+      a('pending', { number: 11 }),
+    ],
     'o/r',
     NOW
   );
@@ -56,21 +90,35 @@ test('each section lists only its own PRs, and bots and in-review PRs are left o
   assert.deepEqual(prs(section('Needs a maintainer before closing (')), [4]);
   assert.deepEqual(prs(section('💤 Inactive (')), [5]);
   assert.deepEqual(prs(section('🛡️ Exempt (')), [6]);
-  assert.ok(!prs(body).includes(7) && !prs(body).includes(8));
+  for (const n of [7, 8, 9, 11]) assert.ok(!prs(body).includes(n), `#${n}`);
 });
 
-test('the badges carry each section count; only Inactive links, to its label search', () => {
-  const body = renderReport([a('ready', { number: 1 }), a('ready', { number: 2 }), a('inactive', { number: 3 })], 'o/r', NOW);
+test('the badges carry each section count; only Closing links, and it skips keep-open PRs', () => {
+  const body = renderReport(
+    [
+      a('ready', { number: 1 }),
+      a('ready', { number: 2 }),
+      a('inactive', { number: 3 }),
+      a('inactive', { number: 4, labels: ['problem/stale'] }),
+      a('needs-maintainer', { number: 5, labels: ['problem/stale'] }),
+      a('exempt', { number: 6, labels: ['problem/stale', 'lifecycle/keep-open'] }),
+    ],
+    'o/r',
+    NOW
+  );
   assert.ok(body.includes('![Ready to merge: 2](https://img.shields.io/badge/Ready_to_merge-2-brightgreen?style=flat-square)'));
   assert.ok(!body.includes('[![Ready to merge'), 'no dead link on a badge without a label');
-  assert.ok(body.includes('[![Inactive: 1](https://img.shields.io/badge/Inactive-1-lightgrey?style=flat-square)](https://github.com/o/r/pulls?q=is%3Apr%20is%3Aopen%20label%3A%22problem%2Finactive%22)'));
+  assert.ok(body.includes('![Inactive: 2](https://img.shields.io/badge/Inactive-2-lightgrey?style=flat-square)') && !body.includes('[![Inactive'));
+  assert.ok(body.includes('[![Closing: 2](https://img.shields.io/badge/Closing-2-red?style=flat-square)](https://github.com/o/r/pulls?q=is%3Apr%20is%3Aopen%20label%3A%22problem%2Fstale%22)'));
 });
 
-test('awaiting review is grouped by age, oldest group first and open', () => {
-  const body = renderReport([a('awaiting-review', { number: 1 }, { idleDays: 5 }), a('awaiting-review', { number: 2 }, { idleDays: 400 })], 'o/r', NOW);
+test('awaiting review is grouped by age, oldest group first and open, with CI approval as a note', () => {
+  const body = renderReport([a('awaiting-review', { number: 1, ciAwaitingApproval: true }, { idleDays: 5 }), a('awaiting-review', { number: 2 }, { idleDays: 400 })], 'o/r', NOW);
   assert.match(body, /<details open><summary>🔴 <b>Waiting over a year<\/b> \(1\)<\/summary>/);
   assert.match(body, /<details><summary>🟢 <b>Waiting under a month<\/b> \(1\)<\/summary>/);
   assert.ok(body.indexOf('pull/2)') < body.indexOf('pull/1)'));
+  assert.match(body, /pull\/1\).*CI awaiting approval/);
+  assert.doesNotMatch(body, /pull\/2\).*CI awaiting approval/);
 });
 
 test('humanAge switches from days to months to years', () => {
@@ -79,33 +127,101 @@ test('humanAge switches from days to months to years', () => {
   assert.equal(humanAge(1130), '3.1\u00a0y');
 });
 
+test('a negative age (a date in the future) still renders a row', () => {
+  const body = renderReport([a('ready', { number: 1 }, { idleDays: -3 })], 'o/r', NOW);
+  assert.match(body, /pull\/1\).*🟢\u00a00\u00a0d/);
+});
+
 test('long titles are shortened and first-time contributors flagged', () => {
   const body = renderReport([a('ready', { title: 'x'.repeat(200), authorAssociation: 'FIRST_TIME_CONTRIBUTOR' })], 'o/r', NOW);
   assert.ok(body.includes(`${'x'.repeat(79)}…`) && !body.includes('x'.repeat(80)));
   assert.ok(body.includes('[alice](https://github.com/alice) 🆕'));
 });
 
-test('the inactive table says when stale.yaml acts next', () => {
-  const body = renderReport([a('inactive', { number: 1 }), a('inactive', { number: 2, labels: ['problem/stale'] })], 'o/r', NOW);
-  assert.match(body, /`#1`.*💤 stale ≈ 2026-12-15/);
-  assert.match(body, /`#2`.*🔒 closes ≈ 2026-12-15/);
+test('the inactive table says when the PR is warned or closed, from when it started waiting', () => {
+  const p1 = a('inactive', { number: 1 }, { blockedSince: new Date('2026-11-20T00:00:00Z'), waitingDays: 23 });
+  const p2 = a('inactive', { number: 2 }, { blockedSince: new Date('2026-10-01T00:00:00Z'), waitingDays: 73 });
+  const p3 = a('inactive', { number: 3, labels: ['problem/stale'], labelEvents: [{ label: 'problem/stale', at: new Date('2026-12-05T00:00:00Z'), byBot: true }] });
+  const p4 = a('inactive', { number: 4 }, { blockedSince: new Date('2026-09-01T00:00:00Z'), waitingDays: 103 });
+  const body = renderReport([p1, p2, p3, p4], 'o/r', NOW, { plan: { add: [], remove: [], queued: [p4] } });
+  assert.match(body, /`#1`.*⚠️ warned ≈ 2026-12-18/);
+  assert.match(body, /`#2`.*⚠️ warned ≈ next run/);
+  assert.match(body, /`#3`.*🔒 closes ≈ 2026-12-19/);
+  assert.match(body, /`#4`.*daily cap/);
 });
 
-test('sections sort the longest idle first', () => {
-  const body = renderReport([a('needs-maintainer', { number: 1 }, { idleDays: 2 }), a('needs-maintainer', { number: 2 }, { idleDays: 90 })], 'o/r', NOW);
+test('the label changes are listed, worded for a dry run, with a banner', () => {
+  const add = a('inactive', { number: 1 });
+  const readd = a('inactive', { number: 2 });
+  const remove = a('ready', { number: 3, labels: ['problem/stale'] });
+  const queued = a('inactive', { number: 4 });
+  const plan = { add: [{ a: add, warn: true }, { a: readd, warn: false }], remove: [remove], queued: [queued] };
+  const dry = renderReport([add, readd, remove, queued], 'o/r', NOW, { plan, dryRun: true });
+  assert.match(dry, /\[!WARNING\]\n> \*\*Dry run\.\*\*/);
+  assert.match(dry, /Label changes this run would make \(4\)/);
+  assert.match(dry, /`#1`\]\([^)]*\) would warn and label: `draft`, waiting 30 days/);
+  assert.match(dry, /`#2`\]\([^)]*\) would label again/);
+  assert.match(dry, /`#3`\]\([^)]*\) would remove the label: no longer waiting on its author/);
+  assert.match(dry, /`#4`\]\([^)]*\) would warn in a later run/);
+  const real = renderReport([add], 'o/r', NOW, { plan: { add: [{ a: add, warn: true }], remove: [], queued: [] } });
+  assert.doesNotMatch(real, /Dry run/);
+  assert.match(real, /`#1`\]\([^)]*\) warned and labelled/);
+});
+
+test('the stale warning gives the reasons, the date and the way back, without mentions or cross-references', () => {
+  const text = staleWarning(a('inactive', {}, { blockers: [DRAFT, { kind: 'conflict', text: 'merge conflict', since: daysAgo(30) }], blockedSince: new Date('2026-11-13T00:00:00Z'), waitingDays: 30 }));
+  assert.ok(text.startsWith(WARNING_MARKER));
+  assert.match(text, /waiting on its author since 2026-11-13 \(30 days\): draft; merge conflict\./);
+  assert.match(text, /closed in 14 days/);
+  assert.match(text, /`\/reopen`/);
+  assert.ok(!/[@#]/.test(text.slice(WARNING_MARKER.length)));
+});
+
+test('waiting sections sort the longest waiting first', () => {
+  const body = renderReport([a('needs-maintainer', { number: 1 }, { waitingDays: 20, idleDays: 200 }), a('needs-maintainer', { number: 2 }, { waitingDays: 90, idleDays: 2 })], 'o/r', NOW);
   assert.ok(body.indexOf('`#2`') < body.indexOf('`#1`'));
 });
 
-test('a huge report is cut to fit GitHub, collapsed tables first, and says how many rows were left out', () => {
+test('the state round-trips through the body, and anything malformed reads as empty', () => {
+  const state: State = { v: 1, seen: { 12: { conflict: '2026-12-01T00:00:00.000Z' } }, warned: { 13: '2026-12-02T00:00:00.000Z' } };
+  const body = renderReport([a('ready')], 'o/r', NOW, { state });
+  assert.deepEqual(parseState(body), state);
+  assert.deepEqual(parseState(undefined), emptyState());
+  assert.deepEqual(parseState('no block'), emptyState());
+  assert.deepEqual(parseState('<!-- pr-status-state {nope -->'), emptyState());
+  assert.deepEqual(parseState('<!-- pr-status-state {"v":2,"seen":{},"warned":{}} -->'), emptyState());
+  assert.deepEqual(parseState('<!-- pr-status-state {"v":1,"seen":{"1":{"conflict":"soon"}},"warned":{}} -->'), emptyState());
+  assert.deepEqual(parseState('<!-- pr-status-state {"v":1,"seen":{},"warned":{"1":5}} -->'), emptyState());
+  // dates must be in the job's own format, and not in the future
+  assert.deepEqual(parseState('<!-- pr-status-state {"v":1,"seen":{"7":{"conflict":"1"}},"warned":{}} -->', NOW), emptyState());
+  assert.deepEqual(parseState('<!-- pr-status-state {"v":1,"seen":{},"warned":{"7":"2099-01-01"}} -->', NOW), emptyState());
+  assert.deepEqual(parseState('<!-- pr-status-state {"v":1,"seen":{"x":{"conflict":"2026-12-01"}},"warned":{}} -->', NOW), emptyState());
+  assert.deepEqual(parseState('<!-- pr-status-state {"v":1,"seen":{"7":{"other":"2026-12-01"}},"warned":{}} -->', NOW), emptyState());
+  const ok = '<!-- pr-status-state {"v":1,"seen":{"7":{"conflict":"2026-12-01"}},"warned":{"8":"2026-12-02T03:00:00.000Z"}} -->';
+  assert.deepEqual(parseState(ok, NOW), { v: 1, seen: { 7: { conflict: '2026-12-01' } }, warned: { 8: '2026-12-02T03:00:00.000Z' } });
+});
+
+test('a state too big for the issue drops the first sightings but keeps the warnings', () => {
+  const seen = Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [10000 + i, { conflict: '2026-12-01', checks: '2026-12-02' }]));
+  const state: State = { v: 1, seen, warned: { 5: '2026-12-02T00:00:00.000Z' } };
+  const body = renderReport([a('ready')], 'o/r', NOW, { state });
+  assert.ok(body.length <= MAX_BODY);
+  assert.deepEqual(parseState(body, NOW), { v: 1, seen: {}, warned: { 5: '2026-12-02T00:00:00.000Z' } });
+});
+
+test('a huge report is cut to fit GitHub, collapsed tables first, keeps its state, and says how many rows were left out', () => {
   const t = 'x'.repeat(80);
   const many = [
-    ...Array.from({ length: 300 }, (_, i) => a('exempt', { number: 1000 + i, title: t }, { exemptBecause: 'assigned' })),
+    ...Array.from({ length: 300 }, (_, i) => a('exempt', { number: 1000 + i, title: t }, { exemptBecause: 'lifecycle/keep-open' })),
     ...Array.from({ length: 300 }, (_, i) => a('inactive', { number: 2000 + i, title: t })),
     ...Array.from({ length: 60 }, (_, i) => a('needs-maintainer', { number: 3000 + i, title: t })),
   ];
-  const body = renderReport(many, 'o/r', NOW);
+  const state: State = { v: 1, seen: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [2000 + i, { conflict: '2026-12-01T00:00:00.000Z' }])), warned: {} };
+  const plan = { add: many.slice(300, 600).map((x) => ({ a: x, warn: true })), remove: [], queued: [] };
+  const body = renderReport(many, 'o/r', NOW, { plan, state });
   assert.ok(body.length <= MAX_BODY);
   assert.match(body, /…and \d+ more/);
+  assert.deepEqual(parseState(body), state);
   // the maintainer's list survives whole while the collapsed ones are cut
   assert.equal([...body.matchAll(/pull\/3\d{3}\)/g)].length, 60);
   assert.ok([...body.matchAll(/pull\/1\d{3}\)/g)].length < 300);

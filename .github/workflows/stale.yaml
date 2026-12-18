@@ -40,14 +40,6 @@ jobs:
           ascending: true # oldest first; if the budget runs out, the newest items wait for the next run
           # labels to watch for, add, and remove
           any-of-labels: 'problem/more information needed,problem/stale,problem/old draft,problem/bot-not-ready' # only process issues/PRs that have at least one of these labels
-          # PR status job (.github/actions/pr-status/), DISABLED until the maintainers
-          # agree on the rules and label names. To enable, use this
-          # any-of-labels instead of the one above and uncomment the lines
-          # below and the close-pr-message further down:
-          # any-of-labels: 'problem/more information needed,problem/stale,problem/old draft,problem/bot-not-ready,problem/inactive'
-          # exempt-pr-labels: 'lifecycle/keep-open' # a maintainer's opt-out
-          # exempt-all-pr-assignees: true # an assigned PR has an owner
-          # close-pr-label: 'solution/inactive' # lets pr-reopen.yaml tell inactivity closes apart
           labels-to-remove-when-unstale: 'problem/more information needed,problem/old draft' # remove labels when unstale -- should be manually added back if still applicable
           stale-issue-label: 'problem/stale'
           stale-pr-label: 'problem/stale'
@@ -64,7 +56,3 @@ jobs:
           close-pr-message: >
             This PR has been closed due to inactivity and lack of changes.
             If you would like to still work on this PR, please address the review comments and re-open.
-          # PR status job: replaces the close-pr-message above once enabled.
-          # close-pr-message: >
-          #   This PR has been closed because it was waiting on its author and had no activity for 6 weeks.
-          #   Nothing is lost: to pick it up again, comment `/reopen` and push your changes.

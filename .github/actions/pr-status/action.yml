@@ -1,8 +1,8 @@
 name: PR status
 description: >-
-  Labels open pull requests that are waiting on their author with
-  problem/inactive, so stale.yaml can close them, and rewrites the
-  "PR Status Report" issue. See README.md in this directory.
+  Marks open pull requests that have waited on their author for 28 days
+  with problem/stale and a warning, so stale.yaml closes them 14 days
+  later, and rewrites the "PR Status Report" issue. See README.md in this directory.
 
 # Composite on purpose: the logic is the zero-dependency TypeScript next to
 # this file, run by actions/github-script through Node's type stripping, so
@@ -12,12 +12,20 @@ description: >-
 
 inputs:
   github-token:
-    description: Token with pull-requests:write (labels) and issues:write (the status issue).
+    description: >-
+      Token with pull-requests:write (labels, warnings), issues:write (the
+      status issue) and checks:read.
     default: ${{ github.token }}
   dry-run:
     description: >-
-      "true" writes the label changes and the issue body to the job summary
-      instead of labelling PRs and editing the issue.
+      "true" changes no PR: the status issue is still updated, and lists the
+      label changes the job would make.
+    default: "true"
+  cleanup:
+    description: >-
+      "true" only removes problem/stale from every open PR where a bot added
+      it, to undo the job before going back to the old stale.yaml rules.
+      Respects dry-run.
     default: "false"
 
 runs:
@@ -28,6 +36,7 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         DRY_RUN: ${{ inputs.dry-run }}
+        CLEANUP: ${{ inputs.cleanup }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |

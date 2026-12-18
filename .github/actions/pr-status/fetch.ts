@@ -7,6 +7,11 @@ import type { PrFacts } from './types.ts';
 
 // Small pages: check runs make each PR heavy, and larger pages time out.
 const PAGE_SIZE = 20;
+const CONTEXTS_PAGE = 100;
+
+const CONTEXT_FIELDS = `
+  __typename
+  ... on CheckRun { name status conclusion url startedAt completedAt checkSuite { app { slug } } }`;
 
 export const OPEN_PRS_QUERY = `
 query($owner: String!, $repo: String!, $cursor: String) {
@@ -19,19 +24,52 @@ query($owner: String!, $repo: String!, $cursor: String) {
         assignees(first: 1) { totalCount }
         labels(first: 50) { nodes { name } }
         closingIssuesReferences(first: 10) { nodes { number } }
-        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { contexts(first: 100) { nodes {
-          __typename
-          ... on CheckRun { name status conclusion url checkSuite { app { slug } } }
-        } } } } } }
+        commits(last: 1) { nodes { commit {
+          committedDate
+          author { user { login } }
+          checkSuites(first: 50) { nodes { createdAt conclusion app { slug } } }
+          statusCheckRollup { contexts(first: ${CONTEXTS_PAGE}) { pageInfo { hasNextPage endCursor } nodes { ${CONTEXT_FIELDS} } } }
+        } } }
         comments(last: 50) { nodes { createdAt author { login } } }
         reviews(last: 50) { nodes { submittedAt state author { login } } }
+        latestOpinionatedReviews(first: 50) { nodes { submittedAt state author { login } } }
+        timelineItems(itemTypes: [LABELED_EVENT, REOPENED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, CONVERT_TO_DRAFT_EVENT], last: 100) { nodes {
+          __typename
+          ... on LabeledEvent { createdAt label { name } actor { __typename } }
+          ... on ReopenedEvent { createdAt }
+          ... on ConvertToDraftEvent { createdAt }
+          ... on HeadRefForcePushedEvent { createdAt actor { login } }
+        } }
       }
+    }
+  }
+}`;
+
+// More check runs for one PR whose head commit has over 100.
+export const MORE_CONTEXTS_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      commits(last: 1) { nodes { commit {
+        statusCheckRollup { contexts(first: ${CONTEXTS_PAGE}, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { ${CONTEXT_FIELDS} } } }
+      } } }
     }
   }
 }`;
 
 // The GraphQL shapes this module reads; anything else is ignored.
 interface Login { login: string; __typename?: string }
+export interface RawContext {
+  __typename: string;
+  name?: string;
+  status?: string;
+  conclusion?: string | null;
+  url?: string;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  checkSuite?: { app: { slug: string } | null } | null;
+}
+interface Contexts { pageInfo?: { hasNextPage: boolean; endCursor: string | null }; nodes: RawContext[] }
 export interface RawPr {
   number: number;
   title: string;
@@ -48,50 +86,90 @@ export interface RawPr {
   closingIssuesReferences: { nodes: Array<{ number: number }> };
   commits: { nodes: Array<{ commit: {
     committedDate: string;
-    statusCheckRollup: { contexts: { nodes: Array<{
-      __typename: string;
-      name?: string;
-      status?: string;
-      conclusion?: string | null;
-      url?: string;
-      checkSuite?: { app: { slug: string } | null } | null;
-    }> } } | null;
+    author?: { user: { login: string } | null } | null;
+    checkSuites?: { nodes: Array<{ createdAt: string; conclusion: string | null; app: { slug: string } | null }> };
+    statusCheckRollup: { contexts: Contexts } | null;
   } }> };
   comments: { nodes: Array<{ createdAt: string; author: Login | null }> };
   reviews: { nodes: Array<{ submittedAt: string | null; state: string; author: Login | null }> };
+  latestOpinionatedReviews?: { nodes: Array<{ submittedAt: string | null; state: string; author: Login | null }> };
+  timelineItems: { nodes: Array<{
+    __typename?: string;
+    createdAt?: string;
+    label?: { name: string };
+    actor?: { __typename?: string; login?: string } | null;
+  }> };
 }
 
 function latest(dates: Date[]): Date {
   return new Date(Math.max(...dates.map((d) => d.getTime())));
 }
 
+// Only the newest run of each check (by name and app) counts: GitHub keeps
+// the older runs on the same commit, and a check fixed by a re-run (say
+// after editing the title) must not count as failing.
+export function newestRuns(contexts: RawContext[]): CheckRun[] {
+  const newest = new Map<string, { at: number; run: CheckRun }>();
+  for (const c of contexts) {
+    if (c.__typename !== 'CheckRun' || c.name === undefined) continue;
+    const app = c.checkSuite?.app?.slug ?? '';
+    const key = `${c.name}\u0000${app}`;
+    // A run still in progress has no completedAt: it is the newest.
+    const at = c.completedAt ? Date.parse(c.completedAt) : c.startedAt ? Date.parse(c.startedAt) : Infinity;
+    const prev = newest.get(key);
+    if (prev !== undefined && prev.at >= at) continue;
+    newest.set(key, {
+      at,
+      run: {
+        name: c.name,
+        status: (c.status ?? '').toLowerCase(),
+        conclusion: c.conclusion ? c.conclusion.toLowerCase() : null,
+        html_url: c.url ?? '',
+        app: c.checkSuite?.app ? { slug: c.checkSuite.app.slug } : null,
+      },
+    });
+  }
+  return [...newest.values()].map((v) => v.run);
+}
+
 export function toPrFacts(raw: RawPr): PrFacts {
   // A deleted account shows as null; GitHub calls it "ghost".
   const author = raw.author ?? { login: 'ghost', __typename: 'User' };
   const login = author.login.toLowerCase();
-  const isAuthor = (a: Login | null) => a !== null && a.login.toLowerCase() === login;
+  const isAuthor = (a: { login?: string } | null | undefined) => !!a?.login && a.login.toLowerCase() === login;
   const commit = raw.commits.nodes[0]?.commit;
-  const contexts = commit?.statusCheckRollup?.contexts.nodes ?? [];
-  const checkRuns: CheckRun[] = contexts
-    .filter((c) => c.__typename === 'CheckRun' && c.name !== undefined)
-    .map((c) => ({
-      name: c.name!,
-      status: (c.status ?? '').toLowerCase(),
-      conclusion: c.conclusion ? c.conclusion.toLowerCase() : null,
-      html_url: c.url ?? '',
-      app: c.checkSuite?.app ? { slug: c.checkSuite.app.slug } : null,
-    }));
+  const suites = commit?.checkSuites?.nodes ?? [];
 
   const createdAt = new Date(raw.createdAt);
   const authorDates = [
     createdAt,
-    ...(commit ? [new Date(commit.committedDate)] : []),
     ...raw.comments.nodes.filter((c) => isAuthor(c.author)).map((c) => new Date(c.createdAt)),
     ...raw.reviews.nodes.filter((r) => isAuthor(r.author) && r.submittedAt).map((r) => new Date(r.submittedAt!)),
+    ...raw.timelineItems.nodes
+      .filter((e) => e.__typename === 'HeadRefForcePushedEvent' && isAuthor(e.actor) && e.createdAt)
+      .map((e) => new Date(e.createdAt!)),
   ];
-  const changesRequested = raw.reviews.nodes
-    .filter((r) => r.state === 'CHANGES_REQUESTED' && !isAuthor(r.author) && r.submittedAt)
-    .map((r) => new Date(r.submittedAt!));
+  // The head commit counts when the author wrote it (or GitHub can't tell
+  // who did), not when a maintainer pushed to the branch. Its time is when
+  // it reached GitHub: the commit date can be old (a rebase, an amended
+  // commit), and GitHub starts the commit's check suites on push.
+  if (commit && (commit.author?.user == null || isAuthor(commit.author.user))) {
+    // Without check suites, the commit date, but never after the PR's last
+    // update: a wrong clock must not date it in the future, where it would
+    // count as "now" every day.
+    const pushed = suites.length > 0
+      ? Math.min(...suites.map((s) => Date.parse(s.createdAt)))
+      : Math.min(Date.parse(commit.committedDate), Date.parse(raw.updatedAt));
+    authorDates.push(new Date(pushed));
+  }
+
+  const changesRequested = (raw.latestOpinionatedReviews?.nodes ?? [])
+    .filter((r) => r.state === 'CHANGES_REQUESTED' && r.author !== null && !isAuthor(r.author) && r.submittedAt)
+    .map((r) => ({ by: r.author!.login.toLowerCase(), at: new Date(r.submittedAt!) }));
+
+  const at = (type: string) => raw.timelineItems.nodes.filter((e) => e.__typename === type && e.createdAt).map((e) => new Date(e.createdAt!));
+  const reopened = at('ReopenedEvent');
+  const toDraft = at('ConvertToDraftEvent');
 
   return {
     number: raw.number,
@@ -105,12 +183,18 @@ export function toPrFacts(raw: RawPr): PrFacts {
     assigneeCount: raw.assignees.totalCount,
     labels: raw.labels.nodes.map((l) => l.name),
     linkedIssues: raw.closingIssuesReferences.nodes.map((i) => i.number),
-    checkRuns,
+    checkRuns: newestRuns(commit?.statusCheckRollup?.contexts.nodes ?? []),
+    ciAwaitingApproval: suites.some((s) => s.app?.slug === 'github-actions' && s.conclusion === 'ACTION_REQUIRED'),
     createdAt,
     updatedAt: new Date(raw.updatedAt),
     lastAuthorActivity: latest(authorDates),
-    lastChangesRequested: changesRequested.length > 0 ? latest(changesRequested) : null,
+    changesRequested,
     reviewers: [...new Set(raw.reviews.nodes.filter((r) => r.author !== null && !isAuthor(r.author)).map((r) => r.author!.login.toLowerCase()))],
+    labelEvents: raw.timelineItems.nodes
+      .filter((e) => e.__typename === 'LabeledEvent' && e.label !== undefined && e.createdAt !== undefined)
+      .map((e) => ({ label: e.label!.name, at: new Date(e.createdAt!), byBot: e.actor?.__typename === 'Bot' })),
+    lastReopened: reopened.length > 0 ? latest(reopened) : null,
+    lastConvertedToDraft: toDraft.length > 0 ? latest(toDraft) : null,
   };
 }
 
@@ -122,7 +206,22 @@ export async function fetchOpenPrs(graphql: GraphQL, owner: string, repo: string
       repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: RawPr[] } };
     };
     const page = data.repository.pullRequests;
-    prs.push(...page.nodes.map(toPrFacts));
+    for (const raw of page.nodes) {
+      // Rare: a head commit with over 100 checks. Read the rest, so a
+      // failing check past the first page still counts.
+      const contexts = raw.commits.nodes[0]?.commit.statusCheckRollup?.contexts;
+      let more = contexts?.pageInfo;
+      while (contexts && more?.hasNextPage) {
+        const extra = (await graphql(MORE_CONTEXTS_QUERY, { owner, repo, number: raw.number, cursor: more.endCursor })) as {
+          repository: { pullRequest: { commits: { nodes: Array<{ commit: { statusCheckRollup: { contexts: Contexts } | null } }> } } };
+        };
+        const next = extra.repository.pullRequest.commits.nodes[0]?.commit.statusCheckRollup?.contexts;
+        if (!next) break;
+        contexts.nodes.push(...next.nodes);
+        more = next.pageInfo;
+      }
+      prs.push(toPrFacts(raw));
+    }
     if (!page.pageInfo.hasNextPage) return prs;
     cursor = page.pageInfo.endCursor;
   }
