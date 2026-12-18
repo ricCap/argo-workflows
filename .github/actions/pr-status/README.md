@@ -1,7 +1,7 @@
 # PR status job
 
 > [!NOTE]
-> **Dry run.** [`pr-status.yaml`](../../workflows/pr-status.yaml) runs daily but changes no PR: it only updates the status issue, which lists the label changes it would make. [`pr-reopen.yaml`](../../workflows/pr-reopen.yaml) is disabled and [`stale.yaml`](../../workflows/stale.yaml) is unchanged. See [Enabling](#enabling).
+> **Disabled.** [`pr-status.yaml`](../../workflows/pr-status.yaml) has no triggers yet. Once they are uncommented it runs daily as a dry run that changes no PR: it only updates the status issue, which lists the label changes it would make. [`pr-reopen.yaml`](../../workflows/pr-reopen.yaml) is disabled and [`stale.yaml`](../../workflows/stale.yaml) is unchanged. See [Enabling](#enabling).
 
 A local composite action, run daily by [`pr-status.yaml`](../../workflows/pr-status.yaml), that keeps open pull requests moving. It does two things:
 
@@ -80,7 +80,7 @@ GitHub only lets people without write access reopen a PR they closed themselves.
 - Edited in place, and only when its text changed. Editing an issue body notifies no one.
 - **No mentions, no backlinks.** Authors appear as profile links (which notify no one), PR and issue links go through `redirect.github.com` (as Renovate does). Titles are escaped: no HTML, links, images, code or emphasis, `@` and `#` broken up with a zero-width space, as are `GH-123` and URLs. A plain `#123` or `github.com/…/pull/123` would add a "mentioned this" event to every listed PR on every edit, which also counts as activity for stale.yaml.
 - Layout: a row of count badges, then Ready to merge, Awaiting review (grouped by idle time, oldest group open) and Needs a maintainer, with Inactive, this run's label changes and Exempt collapsed. Ages show as 🟢 under a month, 🟡 1–3 months, 🟠 3–12 months, 🔴 over a year.
-- The badges are static [shields.io](https://shields.io/badges/static-badge) images. Only a label and a count go into each URL, and GitHub's image proxy fetches them, so readers never contact shields.io. Only the Closing badge is a link, to the open PRs labelled `problem/stale`: GitHub's issue page doesn't scroll to anchors in an issue body. It counts every PR that will close, including ones a maintainer labelled by hand, and not those labelled `lifecycle/keep-open`.
+- The badges are static [shields.io](https://shields.io/badges/static-badge) images. Only a label and a count go into each URL, and GitHub's image proxy fetches them, so readers never contact shields.io. Only the Closing badge is a link, to the open PRs labelled `problem/stale`: GitHub's issue page doesn't scroll to anchors in an issue body. Active counts the PRs in no other section: in review, waiting on their author for under 14 days, or waiting for GitHub's checks, so the section badges add up to every open PR except bots'. Closing counts every PR that will close, including ones a maintainer labelled by hand, and not those labelled `lifecycle/keep-open`.
 - Kept under GitHub's 65,536-character limit by showing fewer rows, with a note saying how many were left out. The collapsed tables are cut first and Needs a maintainer last.
 
 ## State
@@ -102,7 +102,7 @@ Scheduled runs are dry runs until enabled: no labels or comments, but the status
 
 ## Enabling
 
-1. Let the dry run go for a few days and check its "Label changes" list. Create `lifecycle/keep-open` and `solution/stale` (`problem/stale` exists).
+1. In `pr-status.yaml`, replace `workflow_call` with the commented triggers to start the daily dry run. Let it go for a few days and check its "Label changes" list. Create `lifecycle/keep-open` and `solution/stale` (`problem/stale` exists).
 2. In one PR:
    - in `pr-status.yaml`, change the scheduled `dry-run` fallback from `'true'` to `'false'`;
    - in `stale.yaml`, add to the `actions/stale` step:
