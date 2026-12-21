@@ -155,19 +155,24 @@ For a duty cycle expressed as a fraction, it computes:
 
 ```text
 gap   = smoothedDuration × (1 − dutyCycle) / dutyCycle
-delay = clamp(lastReconcileEnd + gap − now, COMPLETED_REQUEUE_TIME_MS, DEFAULT_REQUEUE_TIME)
+delay = clamp(gapStart + gap − now, COMPLETED_REQUEUE_TIME_MS, DEFAULT_REQUEUE_TIME)
 ```
+
+`gapStart` is usually when the last reconciliation ended.
+If a reconciliation is running when the completion arrives, `gapStart` is when that reconciliation should end: its start plus `smoothedDuration`, or now if it has already run longer.
+If an earlier completion or outdated-retry requeue is already due, the controller runs one more reconciliation before this one, so `gapStart` moves one `smoothedDuration` later: after the running reconciliation, or after now if none is running.
 
 For example, a one-second reconciliation at `20` percent needs a four-second gap after it ends.
 If the completion event arrives one second into that gap, the requested delay is three seconds, bounded by `COMPLETED_REQUEUE_TIME_MS` and `DEFAULT_REQUEUE_TIME`.
+If it arrives half a second into a reconciliation instead, the requested delay is four and a half seconds: the rest of that reconciliation plus the four-second gap.
+A reconciliation that runs longer than `smoothedDuration` eats into the gap, so the wait can then be shorter than the target requires.
 A workflow without a timing measurement uses `COMPLETED_REQUEUE_TIME_MS`, capped at `DEFAULT_REQUEUE_TIME`.
 If `COMPLETED_REQUEUE_TIME_MS` exceeds `DEFAULT_REQUEUE_TIME`, `DEFAULT_REQUEUE_TIME` takes precedence and the controller logs a warning at startup.
 The controller tracks timing by workflow UID, clears it on completion or deletion, and sweeps timing records idle for more than 40 minutes at most once per minute during reconciliation or workflow-version bookkeeping.
 
 This is a per-workflow scheduling target, not a strict worker quota or a cluster-wide rate limit.
 An earlier queued event can reconcile sooner, and `DEFAULT_REQUEUE_TIME` limits how far an expensive workflow can back off.
-Timing includes only finished reconciliations.
-If a completion arrives during a reconciliation, the controller counts the running time since the previous reconciliation ended toward the idle gap, so the requested wait can be shorter than the target requires.
+The smoothed duration includes only finished reconciliations.
 The number of workflow workers and the client `--qps` and `--burst` settings still bound overall throughput.
 Use the `workflow_completion_requeue_delay` and `workflow_reconcile_utilization` [metrics](metrics.md#default-controller-metrics) alongside `queue_latency`, `client_rate_limiter_latency` and `resource_rate_limiter_latency` to assess the effect.
 The utilization histogram aggregates per-workflow samples without workflow-name or UID labels.

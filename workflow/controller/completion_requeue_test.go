@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync"
 	"testing"
@@ -132,10 +133,135 @@ func TestCompletionRequeueDelay(t *testing.T) {
 					"uid": {duration: tt.duration, lastEnd: now.Add(-tt.elapsed)},
 				},
 			}
-			assert.Equal(t, tt.want, controller.completionRequeueDelay("uid", now))
-			assert.Equal(t, min(tt.floor, tt.ceiling), controller.completionRequeueDelay("new-uid", now), "same-name replacement must not inherit timing")
+			assert.Equal(t, tt.want, controller.completionRequeueDelayByUID("uid", now))
+			assert.Equal(t, min(tt.floor, tt.ceiling), controller.completionRequeueDelayByUID("new-uid", now), "same-name replacement must not inherit timing")
 		})
 	}
+}
+
+// reconcileTimingFor reads a workflow's timing record under its lock.
+func (wfc *WorkflowController) reconcileTimingFor(uid types.UID) workflowReconcileTiming {
+	wfc.lastWrittenVersions.mutex.RLock()
+	defer wfc.lastWrittenVersions.mutex.RUnlock()
+	return wfc.reconcileTimings[uid]
+}
+
+// completionRequeueDelayByUID is completionRequeueDelay for a workflow's stored timing.
+func (wfc *WorkflowController) completionRequeueDelayByUID(uid types.UID, now time.Time) time.Duration {
+	return wfc.completionRequeueDelay(wfc.reconcileTimingFor(uid), now)
+}
+
+// TestCompletionRequeueDelayDuringReconcile checks that a completion arriving
+// while a reconcile runs, or while a requested one is due, paces the next
+// reconcile from the end of that one rather than from the last finished one.
+func TestCompletionRequeueDelayDuringReconcile(t *testing.T) {
+	now := time.Now()
+	for _, tt := range []struct {
+		name   string
+		timing workflowReconcileTiming
+		want   time.Duration
+	}{
+		{"in flight", workflowReconcileTiming{duration: time.Second, lastEnd: now.Add(-10 * time.Second), inFlightSince: now.Add(-250 * time.Millisecond)}, 4750 * time.Millisecond},
+		{"in flight overrun", workflowReconcileTiming{duration: time.Second, lastEnd: now.Add(-10 * time.Second), inFlightSince: now.Add(-3 * time.Second)}, 4 * time.Second},
+		{"due", workflowReconcileTiming{duration: time.Second, lastEnd: now.Add(-10 * time.Second), dueAt: now}, 5 * time.Second},
+		{"not yet due", workflowReconcileTiming{duration: time.Second, lastEnd: now.Add(-time.Second), dueAt: now.Add(3 * time.Second)}, 3 * time.Second},
+		// A requeue due during a reconcile reruns the workflow straight after it.
+		{"in flight with a due requeue", workflowReconcileTiming{duration: time.Second, lastEnd: now.Add(-10 * time.Second), inFlightSince: now.Add(-250 * time.Millisecond), dueAt: now}, 5750 * time.Millisecond},
+		{"in flight overrun with a due requeue", workflowReconcileTiming{duration: time.Second, lastEnd: now.Add(-10 * time.Second), inFlightSince: now.Add(-3 * time.Second), dueAt: now}, 5 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			controller := &WorkflowController{
+				minCompletionRequeueDelay:  new(time.Millisecond),
+				requeueTime:                10 * time.Second,
+				completionDutyCyclePercent: 20,
+			}
+			assert.Equal(t, tt.want, controller.completionRequeueDelay(tt.timing, now))
+		})
+	}
+}
+
+// TestWorkflowReconcileMarks checks how dequeues, running reconciles and
+// completion requeues mark and clear a workflow's timing record.
+func TestWorkflowReconcileMarks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := logging.TestContext(t.Context())
+		controller, _ := newCompletionDelayController(t, 10*time.Second, new(time.Second))
+		wf := &wfv1.Workflow{ObjectMeta: metav1.ObjectMeta{UID: "uid"}}
+		timing := func() workflowReconcileTiming { return controller.reconcileTimingFor(wf.UID) }
+		enqueue := func() { controller.enqueueAfterCompletionDelay(ctx, "default/wf", wf.UID, requeueTriggerCompletion) }
+
+		controller.startWorkflowReconcile(wf.UID, time.Now())
+		controller.endWorkflowReconcile(wf.UID)
+		enqueue()
+		assert.Empty(t, controller.reconcileTimings, "without timing there is nothing to mark")
+
+		controller.recordWorkflowReconcile(ctx, wf, time.Now().Add(-time.Second), time.Now())
+		enqueue()
+		due := time.Now().Add(4 * time.Second)
+		assert.Equal(t, due, timing().dueAt, "a requeue records when it becomes ready")
+		controller.startWorkflowReconcile(wf.UID, time.Now())
+		assert.Equal(t, time.Now(), timing().inFlightSince)
+		enqueue()
+		assert.Equal(t, due, timing().dueAt, "a later request keeps the earliest, which the workqueue keeps too")
+		controller.endWorkflowReconcile(wf.UID)
+		assert.True(t, timing().inFlightSince.IsZero(), "a reconcile that ends without recording clears its mark")
+
+		time.Sleep(time.Second)
+		controller.workflowDequeued(wf.UID, time.Now())
+		assert.Equal(t, due, timing().dueAt, "a dequeue for another event leaves the requeue the workqueue still holds")
+		time.Sleep(3 * time.Second)
+		enqueue()
+		next := time.Now().Add(5 * time.Second)
+		assert.Equal(t, due, timing().dueAt)
+		assert.Equal(t, next, timing().nextDueAt, "a requeue requested after dueAt fired waits on its own, after the due reconcile")
+		controller.workflowDequeued(wf.UID, time.Now())
+		assert.Equal(t, next, timing().dueAt, "the dequeue consumes the fired requeue, and the waiting one takes its place")
+		assert.True(t, timing().nextDueAt.IsZero())
+		time.Sleep(5 * time.Second)
+		controller.workflowDequeued(wf.UID, time.Now())
+		assert.True(t, timing().dueAt.IsZero(), "the dequeue once it is due consumes the requeue")
+
+		enqueue()
+		time.Sleep(time.Until(timing().dueAt))
+		enqueue()
+		require.False(t, timing().nextDueAt.IsZero())
+		time.Sleep(time.Until(timing().nextDueAt))
+		controller.workflowDequeued(wf.UID, time.Now())
+		assert.True(t, timing().dueAt.IsZero(), "a waiting requeue that fired into the queued key is consumed with it")
+		assert.True(t, timing().nextDueAt.IsZero())
+
+		enqueue()
+		time.Sleep(time.Until(timing().dueAt))
+		enqueue()
+		next = timing().nextDueAt
+		require.False(t, next.IsZero())
+		recordStart := time.Now()
+		time.Sleep(time.Second)
+		controller.recordWorkflowReconcile(ctx, wf, recordStart, time.Now())
+		assert.Equal(t, next, timing().nextDueAt, "recording keeps a requeue still waiting")
+		time.Sleep(time.Until(next))
+		controller.workflowDequeued(wf.UID, time.Now())
+		require.Zero(t, timing().dueAt)
+
+		start := time.Now()
+		controller.startWorkflowReconcile(wf.UID, start)
+		enqueue()
+		due = timing().dueAt
+		require.False(t, due.IsZero())
+		time.Sleep(time.Second)
+		controller.recordWorkflowReconcile(ctx, wf, start, time.Now())
+		assert.True(t, timing().inFlightSince.IsZero(), "recording a finished reconcile clears its mark")
+		assert.Equal(t, due, timing().dueAt, "recording keeps a requeue requested during the reconcile")
+	})
+	t.Run("disabled", func(t *testing.T) {
+		now := time.Now()
+		seeded := workflowReconcileTiming{duration: time.Second, inFlightSince: now.Add(-time.Second), dueAt: now.Add(-time.Second), nextDueAt: now.Add(time.Second)}
+		controller := &WorkflowController{reconcileTimings: map[types.UID]workflowReconcileTiming{"uid": seeded}}
+		controller.startWorkflowReconcile("uid", now)
+		controller.workflowDequeued("uid", now)
+		controller.endWorkflowReconcile("uid")
+		assert.Equal(t, seeded, controller.reconcileTimings["uid"], "with COMPLETED_REQUEUE_TIME_MS unset the marks change nothing")
+	})
 }
 
 // TestWorkflowReconcileTiming checks duration smoothing, utilization sampling,
@@ -209,7 +335,7 @@ func TestWorkflowReconcileTimingCleanup(t *testing.T) {
 	})
 }
 
-// TestWorkflowReconcileTimingConcurrent exercises timing reads, updates, and
+// TestWorkflowReconcileTimingConcurrent exercises timing reads, every writer, and
 // completion cleanup concurrently to expose races and resurrected records.
 func TestWorkflowReconcileTimingConcurrent(t *testing.T) {
 	ctx := logging.TestContext(t.Context())
@@ -221,8 +347,12 @@ func TestWorkflowReconcileTimingConcurrent(t *testing.T) {
 		wg.Go(func() {
 			for range 100 {
 				now := time.Now()
+				controller.workflowDequeued(wf.UID, now)
+				controller.startWorkflowReconcile(wf.UID, now)
+				controller.enqueueAfterCompletionDelay(ctx, "default/wf", wf.UID, requeueTriggerCompletion)
 				controller.recordWorkflowReconcile(ctx, wf, now.Add(-time.Millisecond), now)
-				controller.completionRequeueDelay(wf.UID, now)
+				controller.endWorkflowReconcile(wf.UID)
+				controller.completionRequeueDelayByUID(wf.UID, now)
 				controller.recordWorkflowCompleted(wf)
 			}
 		})
@@ -315,12 +445,10 @@ status:
 		})
 		controller.workflowKeyLock = delayedWorkflowKeyLock{controller.workflowKeyLock}
 		require.True(t, controller.processNextItem(ctx))
-		controller.lastWrittenVersions.mutex.RLock()
-		timing := controller.reconcileTimings[wf.UID]
-		controller.lastWrittenVersions.mutex.RUnlock()
+		timing := controller.reconcileTimingFor(wf.UID)
 		assert.Equal(t, 3*time.Second, timing.duration, "two-second hydration plus one-second operate(), excluding the five-second lock wait")
 		assert.Equal(t, time.Now(), timing.lastEnd)
-		assert.Equal(t, 10*time.Second, controller.completionRequeueDelay(wf.UID, time.Now()), "hydration increases the gap to the requeue ceiling")
+		assert.Equal(t, 10*time.Second, controller.completionRequeueDelayByUID(wf.UID, time.Now()), "hydration increases the gap to the requeue ceiling")
 		attrs := attribute.NewSet()
 		operation, err := testExporter.GetFloat64HistogramData(ctx, telemetry.InstrumentOperationDurationSeconds.Name(), &attrs)
 		require.NoError(t, err)
@@ -328,4 +456,128 @@ status:
 		assert.InDelta(t, 1.0, operation.Sum, 0.000001, "operation_duration_seconds still measures only operate()")
 		repo.AssertExpectations(t)
 	})
+}
+
+// TestProcessNextItemMarksReconcile checks that processNextItem consumes a due
+// completion requeue on dequeue, marks the workflow in flight while it runs, and
+// leaves no mark once it has finished, including when it returns before operate()
+// because the workflow is postponed.
+func TestProcessNextItemMarksReconcile(t *testing.T) {
+	for _, postponed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("postponed=%v", postponed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := logging.TestContext(t.Context())
+				wf := wfv1.MustUnmarshalWorkflow(`
+metadata:
+  name: marks
+  namespace: default
+  uid: marks-uid
+spec:
+  entrypoint: main
+  templates:
+    - name: main
+      suspend: {}
+`)
+				cancel, controller := newController(ctx, wf, func(controller *WorkflowController) {
+					controller.minCompletionRequeueDelay = new(time.Millisecond)
+					controller.reconcileTimings = map[types.UID]workflowReconcileTiming{
+						wf.UID: {duration: time.Second, lastEnd: time.Now().Add(-time.Minute), dueAt: time.Now()},
+					}
+				})
+				defer cancel()
+				defer controller.wfArchiveQueue.ShutDown()
+				defer func() { assert.NoError(t, controller.ShutdownMetrics(ctx)) }()
+				defer func() { assert.NoError(t, controller.ShutdownTracing(ctx)) }()
+				if postponed {
+					// Another workflow holds the only slot, so this one is postponed
+					// and processNextItem returns without reaching operate().
+					controller.Config.Parallelism = 1
+					controller.throttler = controller.newThrottler()
+					controller.throttler.Add("default/other", 0, time.Now())
+					require.True(t, controller.throttler.Admit("default/other"))
+				}
+				var during workflowReconcileTiming
+				controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("update", "workflows", func(k8stesting.Action) (bool, runtime.Object, error) {
+					during = controller.reconcileTimingFor(wf.UID)
+					return false, nil, nil
+				})
+				start := time.Now()
+				require.True(t, controller.processNextItem(ctx))
+				assert.Equal(t, start, during.inFlightSince, "the reconcile runs with the workflow marked in flight")
+				assert.True(t, during.dueAt.IsZero(), "the dequeue consumed the due requeue")
+				assert.True(t, controller.reconcileTimingFor(wf.UID).inFlightSince.IsZero(), "no mark is left after the reconcile")
+			})
+		})
+	}
+}
+
+// TestCompletionRequeueDutyCycleUnderSteadyCompletions drives a real workqueue
+// with a completion every 10ms while each reconcile takes one second, the way a
+// large fan-out does. At a 20% duty cycle the workflow should hold one worker
+// about 20% of the time. With a busy worker another workflow is always queued,
+// so this one's requeues regularly wait for the worker while completions keep
+// arriving.
+func TestCompletionRequeueDutyCycleUnderSteadyCompletions(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		other time.Duration // reconcile time of a workflow that is always queued, or zero
+	}{
+		{"dedicated worker", 0},
+		{"busy worker", 700 * time.Millisecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := logging.TestContext(t.Context())
+				controller, _ := newCompletionDelayController(t, 10*time.Second, new(time.Second))
+				wf := &wfv1.Workflow{ObjectMeta: metav1.ObjectMeta{Name: "fan-out", Namespace: "default", UID: "fan-out-uid"}}
+				const (
+					key       = "default/fan-out"
+					otherKey  = "default/other"
+					reconcile = time.Second
+					window    = 300 * time.Second
+				)
+				var busy time.Duration
+				reconciles := 0
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					for {
+						k, quit := controller.wfQueue.Get()
+						if quit {
+							return
+						}
+						if k == otherKey {
+							time.Sleep(tt.other)
+							controller.wfQueue.Done(k)
+							continue
+						}
+						start := time.Now()
+						// The same calls processNextItem makes around a reconcile.
+						controller.workflowDequeued(wf.UID, start)
+						controller.startWorkflowReconcile(wf.UID, start)
+						time.Sleep(reconcile)
+						controller.recordWorkflowReconcile(ctx, wf, start, time.Now())
+						controller.endWorkflowReconcile(wf.UID)
+						busy += reconcile
+						reconciles++
+						controller.wfQueue.Done(k)
+					}
+				}()
+				for stop := time.Now().Add(window); time.Now().Before(stop); time.Sleep(10 * time.Millisecond) {
+					controller.enqueueAfterCompletionDelay(ctx, key, wf.UID, requeueTriggerCompletion)
+					if tt.other > 0 {
+						controller.wfQueue.Add(otherKey)
+					}
+				}
+				controller.wfQueue.ShutDown()
+				<-done
+				utilization := float64(busy) / float64(window)
+				t.Logf("%d reconciles in %s, utilization %.2f", reconciles, window, utilization)
+				// Events and the worker share instants, and their order varies (more
+				// under -race), which can add a few reconciles.
+				assert.GreaterOrEqual(t, utilization, 0.15, "completions must still be reconciled")
+				assert.LessOrEqual(t, utilization, 0.25, "a steady completion stream must not push the workflow past its duty cycle")
+			})
+		})
+	}
 }

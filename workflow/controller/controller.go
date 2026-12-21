@@ -1119,6 +1119,7 @@ func (wfc *WorkflowController) processNextItem(ctx context.Context) bool {
 		logger.WithField("key", key).Warn(ctx, "Index is not an unstructured")
 		return true
 	}
+	wfc.workflowDequeued(un.GetUID(), time.Now())
 
 	if outdated, completed := wfc.isOutdated(ctx, un); outdated {
 		if completed {
@@ -1139,6 +1140,8 @@ func (wfc *WorkflowController) processNextItem(ctx context.Context) bool {
 		wfc.settlePendingActions(ctx, un, wfv1.WorkflowActionReasonWorkflowCompleted)
 		return true
 	}
+	wfc.startWorkflowReconcile(un.GetUID(), reconcileStart)
+	defer wfc.endWorkflowReconcile(un.GetUID())
 
 	wf, err := util.FromUnstructured(un)
 	if err != nil {
