@@ -143,8 +143,16 @@ const (
 	// LabelKeyInterrupt is a label the controller applies to a pooled WorkflowTaskResult to tell its worker to stop the task.
 	LabelKeyInterrupt = workflow.WorkflowFullName + "/interrupt"
 
-	// AnnotationKeyActorTask marks a task result as an actor step's, and holds
-	// the record of the actor the step was given to.
+	// LabelKeyActorAgent is set to "true" on an agent pod that serves actors,
+	// for the headless Service argo-agents, which an administrator creates in
+	// the namespace, to select.
+	LabelKeyActorAgent = workflow.WorkflowFullName + "/actor-agent"
+
+	// AnnotationKeyActorTask is on every task result argo-agent creates for an
+	// actor step: its record of who it handed the task to. Only argo-agent
+	// writes it. The workflow controller tells an actor step's result from a
+	// pod's by its presence, and reads the name of the actor in it to tell an
+	// earlier run's result apart: {"actorTask":{"actorName":...}}.
 	AnnotationKeyActorTask = workflow.WorkflowFullName + "/actor-task"
 
 	// LabelKeyCronWorkflowCompleted is a label applied to the cron workflow when the configured stopping condition is achieved
