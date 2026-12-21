@@ -6,3 +6,5 @@ MD007:
 MD024:
   siblings_only: true
 MD034: false
+# table alignment is a matter of taste, and generated tables do not follow one style
+MD060: false

@@ -63,7 +63,7 @@ See [TLS](tls.md).
 ### SSO
 
 See [SSO](argo-server-sso.md).
-See [here](argo-server-sso-argocd.md) about sharing Argo CD's Dex with Argo Workflows.
+See [Use Argo CD Dex for authentication](argo-server-sso-argocd.md) about sharing Argo CD's Dex with Argo Workflows.
 
 ## Access the Argo Workflows UI
 

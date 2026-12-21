@@ -394,7 +394,7 @@ Or for simplicity use the Argo CLI `argo delete` command with flag `--force`, wh
 
 ### Forcing Finalizer Removal
 
-The Workflow Spec has a flag called `forceFinalizerRemoval` (see [here](../fields.md#workflowlevelartifactgc)) to force the finalizer's removal even if Artifact GC fails.
+The Workflow Spec has a flag called `forceFinalizerRemoval` (see [`WorkflowLevelArtifactGC`](../fields.md#workflowlevelartifactgc)) to force the finalizer's removal even if Artifact GC fails.
 This covers both a GC Pod that ran and failed and a strategy that was abandoned because the controller could not start it:
 
 ```yaml

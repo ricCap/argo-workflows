@@ -1120,7 +1120,7 @@ docs-linkcheck:
 $(TOOL_MARKDOWNLINT): Makefile
 # update this in Nix when upgrading it here
 ifneq ($(USE_NIX), true)
-	npm list -g markdownlint-cli@0.33.0 > /dev/null || npm i -g markdownlint-cli@0.33.0
+	npm list -g markdownlint-cli@0.50.1 > /dev/null || npm i -g markdownlint-cli@0.50.1
 endif
 
 .PHONY: docs-lint

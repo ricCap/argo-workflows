@@ -54,7 +54,7 @@ You can try Argo Workflows via one of the following:
 
 ## Ecosystem
 
-Just some of the projects that use or rely on Argo Workflows (complete list [here](https://github.com/akuity/awesome-argo#ecosystem-projects)):
+Just some of the projects that use or rely on Argo Workflows (see the [complete list](https://github.com/akuity/awesome-argo#ecosystem-projects)):
 
 * [Argo Events](https://github.com/argoproj/argo-events)
 * [Hera](https://github.com/argoproj-labs/hera)

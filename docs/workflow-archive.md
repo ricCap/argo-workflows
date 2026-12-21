@@ -137,7 +137,7 @@ Example:
       archiveTTL: 10d
 
 The `ARCHIVED_WORKFLOW_GC_PERIOD` variable defines the periodicity of running the garbage collection function.
-The default value is documented [here](environment-variables.md).
+The default value is documented in [environment variables](environment-variables.md).
 When the workflow controller starts, it sets the ticker to run every `ARCHIVED_WORKFLOW_GC_PERIOD`.
 It does not run the garbage collection function immediately and the first garbage collection happens only after the period defined in the `ARCHIVED_WORKFLOW_GC_PERIOD` variable.
 

@@ -5,7 +5,7 @@
 `ClusterWorkflowTemplates` are cluster scoped `WorkflowTemplates`. `ClusterWorkflowTemplate`
 can be created cluster scoped like `ClusterRole` and can be accessed across all namespaces in the cluster.
 
-`WorkflowTemplates` documentation [link](./workflow-templates.md)
+See the [`WorkflowTemplates` documentation](./workflow-templates.md).
 
 ## Defining `ClusterWorkflowTemplate`
 

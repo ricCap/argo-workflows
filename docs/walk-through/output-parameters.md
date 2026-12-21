@@ -56,7 +56,7 @@ It is accessible from the `outputs` map: `outputs.result`.
 
 ### Scripts
 
-Outputs of a `script` are assigned to standard output and captured in the `result` parameter. More details [here](scripts-and-results.md).
+Outputs of a `script` are assigned to standard output and captured in the `result` parameter. See [scripts and results](scripts-and-results.md) for more details.
 
 ### Containers
 
