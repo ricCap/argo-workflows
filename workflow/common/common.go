@@ -143,6 +143,10 @@ const (
 	// LabelKeyInterrupt is a label the controller applies to a pooled WorkflowTaskResult to tell its worker to stop the task.
 	LabelKeyInterrupt = workflow.WorkflowFullName + "/interrupt"
 
+	// AnnotationKeyActorTask marks a task result as an actor step's, and holds
+	// the record of the actor the step was given to.
+	AnnotationKeyActorTask = workflow.WorkflowFullName + "/actor-task"
+
 	// LabelKeyCronWorkflowCompleted is a label applied to the cron workflow when the configured stopping condition is achieved
 	LabelKeyCronWorkflowCompleted = workflow.CronWorkflowFullName + "/completed"
 
@@ -254,6 +258,10 @@ const (
 
 	// Finalizer blocks the deletion of pods until the controller captures their status.
 	FinalizerPodStatus = workflow.WorkflowFullName + "/status"
+
+	// FinalizerActors blocks the deletion of a workflow until every actor it
+	// is responsible for (status.actors) is deleted or released.
+	FinalizerActors = workflow.WorkflowFullName + "/actors"
 
 	// LabelKeyConfigMapType is the label key for the type of configmap.
 	LabelKeyConfigMapType = "workflows.argoproj.io/configmap-type"

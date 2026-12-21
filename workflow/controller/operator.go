@@ -4493,7 +4493,9 @@ func (woc *wfOperationCtx) setExecWorkflow(ctx context.Context) (context.Context
 
 	// Perform one-time workflow validation
 	if woc.wf.Status.Phase == wfv1.WorkflowUnknown {
-		validateOpts := validate.Opts{}
+		// The controller has no actor runtime, so validation refuses every
+		// actor template.
+		validateOpts := validate.Opts{ActorRuntime: validate.ActorRuntimeFromConfig(nil)}
 		apiWftmplGetter := templateresolution.WrapWorkflowTemplateInterface(woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTemplates(woc.wf.Namespace))
 		apiCwftmplGetter := templateresolution.WrapClusterWorkflowTemplateInterface(woc.controller.wfclientset.ArgoprojV1alpha1().ClusterWorkflowTemplates())
 		wftmplGetter := templateresolution.WrapWorkflowTemplateListerWithFallback(woc.controller.wftmplInformer.Lister().WorkflowTemplates(woc.wf.Namespace), apiWftmplGetter)
