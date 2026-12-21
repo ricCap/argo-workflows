@@ -2,9 +2,11 @@ package http
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/argoproj/argo-workflows/v4/util/retry"
 	waitutil "github.com/argoproj/argo-workflows/v4/util/wait"
 	"github.com/argoproj/argo-workflows/v4/workflow/artifacts/common"
+	"github.com/argoproj/argo-workflows/v4/workflow/artifacts/s3"
 )
 
 // ArtifactDriver is the artifact driver for artifactory and http URLs
@@ -26,6 +29,16 @@ type ArtifactDriver struct {
 
 var _ common.ArtifactDriver = &ArtifactDriver{}
 
+// redactURL returns err, of making or sending a request, with the query of the
+// S3 pre-signed URL it may name removed (s3.RedactSignedURLs). It keeps the
+// error's type, by which it is found transient or not.
+func redactURL(err error) error {
+	if urlErr, ok := stderrors.AsType[*url.Error](err); ok {
+		urlErr.URL = s3.RedactSignedURLs(urlErr.URL)
+	}
+	return err
+}
+
 func (h *ArtifactDriver) retrieveContent(ctx context.Context, inputArtifact *wfv1.Artifact) (http.Response, error) {
 	var req *http.Request
 	var url string
@@ -35,14 +48,14 @@ func (h *ArtifactDriver) retrieveContent(ctx context.Context, inputArtifact *wfv
 		url = inputArtifact.Artifactory.URL
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return http.Response{}, err
+			return http.Response{}, redactURL(err)
 		}
 		req.SetBasicAuth(h.Username, h.Password)
 	case inputArtifact.Artifactory == nil && inputArtifact.HTTP != nil:
 		url = inputArtifact.HTTP.URL
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return http.Response{}, err
+			return http.Response{}, redactURL(err)
 		}
 		for _, h := range inputArtifact.HTTP.Headers {
 			req.Header.Add(h.Name, h.Value)
@@ -59,7 +72,7 @@ func (h *ArtifactDriver) retrieveContent(ctx context.Context, inputArtifact *wfv
 	// `OpenStream()`. On failure we close it here.
 	res, err := h.Client.Do(req)
 	if err != nil {
-		return http.Response{}, err
+		return http.Response{}, redactURL(err)
 	}
 	if res.StatusCode == http.StatusNotFound {
 		_ = res.Body.Close()
@@ -67,7 +80,7 @@ func (h *ArtifactDriver) retrieveContent(ctx context.Context, inputArtifact *wfv
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		_ = res.Body.Close()
-		return http.Response{}, errors.InternalErrorf("loading content from %s failed with reason: %s", url, res.Status)
+		return http.Response{}, errors.InternalErrorf("loading content from %s failed with reason: %s", s3.RedactSignedURLs(url), res.Status)
 	}
 	return *res, nil
 }
@@ -109,7 +122,7 @@ func (h *ArtifactDriver) buildPutRequest(ctx context.Context, body io.Reader, ou
 		url := outputArtifact.Artifactory.URL
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body)
 		if err != nil {
-			return nil, "", err
+			return nil, "", redactURL(err)
 		}
 		req.SetBasicAuth(h.Username, h.Password)
 		return req, url, nil
@@ -117,7 +130,7 @@ func (h *ArtifactDriver) buildPutRequest(ctx context.Context, body io.Reader, ou
 		url := outputArtifact.HTTP.URL
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body)
 		if err != nil {
-			return nil, "", err
+			return nil, "", redactURL(err)
 		}
 		for _, header := range outputArtifact.HTTP.Headers {
 			req.Header.Add(header.Name, header.Value)
@@ -137,13 +150,13 @@ func (h *ArtifactDriver) buildPutRequest(ctx context.Context, body io.Reader, ou
 func (h *ArtifactDriver) doPutRequest(req *http.Request, url, what string) (int, error) {
 	res, err := h.Client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, redactURL(err)
 	}
 	defer func() {
 		_ = res.Body.Close()
 	}()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return res.StatusCode, errors.InternalErrorf("%s to %s failed with reason: %s", what, url, res.Status)
+		return res.StatusCode, errors.InternalErrorf("%s to %s failed with reason: %s", what, s3.RedactSignedURLs(url), res.Status)
 	}
 	return res.StatusCode, nil
 }
