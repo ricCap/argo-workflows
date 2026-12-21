@@ -220,8 +220,20 @@ endif
 
 # Spell-check tool versions. Sourced from nixpkgs under USE_NIX; pinned here for
 # the npm/binary installs below. Keep aligned with dev/nix when bumping.
+# renovate: datasource=npm depName=cspell
 CSPELL_VERSION              := 9.7.0
 TYPOS_VERSION               := 1.47.0
+
+# npm tool versions for the installs below. Renovate bumps each *_VERSION
+# variable with a `# renovate:` annotation (customManagers:makefileVersions).
+# Under USE_NIX, markdownlint-cli and markdown-link-check come from
+# dev/nix/package.json instead, locked by dev/nix/node-packages.nix (node2nix).
+# renovate: datasource=npm depName=markdownlint-cli
+MARKDOWNLINT_CLI_VERSION    := 0.50.1
+# renovate: datasource=npm depName=markdown-link-check
+MARKDOWN_LINK_CHECK_VERSION := 3.11.1
+# renovate: datasource=npm depName=@devcontainers/cli
+DEVCONTAINER_CLI_VERSION    := 0.75.0
 # Map `uname` output to the target triple used by typos' release tarballs.
 TYPOS_UNAME_ARCH            := $(shell uname -m)
 ifeq ($(TYPOS_UNAME_ARCH),arm64)
@@ -837,7 +849,7 @@ dist/argosay:
 	mkdir -p dist
 	cp test/e2e/images/argosay/v2/argosay dist/
 
-# renovate: datasource=github-releases depName=tilt-dev/tilt
+# renovate: datasource=github-releases depName=tilt-dev/tilt extractVersion=^v(?<version>.+)$
 TILT_VERSION          ?= 0.37.3
 
 .PHONY: tilt
@@ -1106,7 +1118,7 @@ docs-spellcheck: $(QUICK_GENERATED_DOCS) ## Spell check docs
 $(TOOL_MARKDOWN_LINK_CHECK): Makefile
 # update this in Nix when upgrading it here
 ifneq ($(USE_NIX), true)
-	npm list -g markdown-link-check@3.11.1 > /dev/null || npm i -g markdown-link-check@3.11.1
+	npm list -g markdown-link-check@$(MARKDOWN_LINK_CHECK_VERSION) > /dev/null || npm i -g markdown-link-check@$(MARKDOWN_LINK_CHECK_VERSION)
 endif
 
 .PHONY: docs-linkcheck
@@ -1120,7 +1132,7 @@ docs-linkcheck:
 $(TOOL_MARKDOWNLINT): Makefile
 # update this in Nix when upgrading it here
 ifneq ($(USE_NIX), true)
-	npm list -g markdownlint-cli@0.50.1 > /dev/null || npm i -g markdownlint-cli@0.50.1
+	npm list -g markdownlint-cli@$(MARKDOWNLINT_CLI_VERSION) > /dev/null || npm i -g markdownlint-cli@$(MARKDOWNLINT_CLI_VERSION)
 endif
 
 .PHONY: docs-lint
@@ -1232,7 +1244,7 @@ hack/featuregen/featuregen: hack/featuregen/main.go hack/featuregen/contents.go 
 
 $(TOOL_DEVCONTAINER): Makefile
 ifeq (, $(shell command -v devcontainer 2>/dev/null))
-	npm list -g @devcontainers/cli@0.75.0 > /dev/null || npm i -g @devcontainers/cli@0.75.0
+	npm list -g @devcontainers/cli@$(DEVCONTAINER_CLI_VERSION) > /dev/null || npm i -g @devcontainers/cli@$(DEVCONTAINER_CLI_VERSION)
 endif
 
 .PHONY: devcontainer-build
