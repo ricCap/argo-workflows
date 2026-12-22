@@ -15,11 +15,11 @@ The stack is upstream `main` at 5f6c9e08a, two commits that carry upstream fixes
 | # | Guarantee | Result |
 |---|---|---|
 | P1 | With actors off, nothing changes | Holds for the operation of a workflow. The three carried upstream fixes change behaviour for everyone (below). |
-| P2 | Actors on and broken: running workflows without actors are not affected | Holds while the runtime is unavailable, hangs, panics or is replaced. No longer holds for a setting that parses but can't be used: since the re-cut, it stops the controller, as a setting that does not parse already did (finding 1). This is by design and documented, so P2's wording should drop "or with a setting that parses but can't be used". |
+| P2 | Actors on and broken: running workflows without actors are not affected | Holds while the runtime is unavailable, hangs, panics or is replaced. Out of scope: a setting under `actors` that does not parse, or parses but can't be used, which stops the controller by design (finding 1). P2 said "or with a setting that parses but can't be used" until the re-cut made that case stop the controller too, and was reworded. |
 | P3 | Actors can be turned off again | Holds: running actor steps end with an error, workflows complete, and a finished workflow with no actor left loses its finalizer. One with an actor left keeps it until someone removes the finalizer by hand, by design. A rollback to a version without actors takes two steps first (finding 4). |
 | P4 | Safe to release before the whole feature is merged | As P1 for commits 1-4. Not checked for each commit on its own: run `TestFVDifferential` on each PR. |
 
-At 5d47dc4f7 (2026-12-17) P2 held with a setting that can't be used, as the controller kept its last good runtime: `OnOffInvalid` keeps that check.
+At 5d47dc4f7 (2026-12-17) the controller kept its last good runtime with a setting that can't be used: `OnOffInvalid` keeps that check.
 
 ## 4a9e2a2c7: the behaviour fixes (2026-12-22)
 
