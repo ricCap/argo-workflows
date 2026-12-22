@@ -189,6 +189,42 @@ func TestActorsConfigAdminHosts(t *testing.T) {
 	assert.False(t, admits("other.example", AdminEgressPort), "a host not listed")
 }
 
+// TestActorsConfigExecutorImage checks that the executor image defaults to
+// the workflow controller's, which must then be pinned by digest too.
+func TestActorsConfigExecutorImage(t *testing.T) {
+	const controllerImage = "quay.io/argoproj/argoexec:v4.2.1" + actorsDigest
+	unset := func() *ActorsConfig {
+		c, err := parseActors(t, actorsYAML)
+		require.NoError(t, err)
+		c.Substrate.ExecutorImage = ""
+		return c
+	}
+	t.Run("set", func(t *testing.T) {
+		c, err := parseActors(t, actorsYAML)
+		require.NoError(t, err)
+		got := c.WithExecutorImage(controllerImage)
+		assert.Equal(t, "quay.io/argoproj/argoexec:v4.2.0"+actorsDigest, got.Substrate.ExecutorImage, "the configured image wins")
+		require.NoError(t, got.Validate())
+	})
+	t.Run("defaulted", func(t *testing.T) {
+		c := unset()
+		got := c.WithExecutorImage(controllerImage)
+		assert.Equal(t, controllerImage, got.Substrate.ExecutorImage)
+		assert.Empty(t, c.Substrate.ExecutorImage, "the configuration itself is not changed")
+		require.NoError(t, got.Validate())
+	})
+	t.Run("defaulted without a digest", func(t *testing.T) {
+		err := unset().WithExecutorImage("quay.io/argoproj/argoexec:latest").Validate()
+		require.ErrorContains(t, err, `actors.substrate.executorImage, or the workflow controller's executor image it defaults to: image "quay.io/argoproj/argoexec:latest" must be pinned by digest`)
+	})
+	t.Run("no substrate", func(t *testing.T) {
+		var nilConfig *ActorsConfig
+		assert.Nil(t, nilConfig.WithExecutorImage(controllerImage))
+		c := &ActorsConfig{}
+		assert.Same(t, c, c.WithExecutorImage(controllerImage))
+	})
+}
+
 func TestCheckImageDigest(t *testing.T) {
 	require.NoError(t, CheckImageDigest("python"+actorsDigest))
 	require.NoError(t, CheckImageDigest("ghcr.io/org/app:v1"+actorsDigest))
