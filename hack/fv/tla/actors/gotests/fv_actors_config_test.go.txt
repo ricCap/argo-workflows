@@ -1,0 +1,76 @@
+package controller
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	apiv1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/yaml"
+
+	"github.com/argoproj/argo-workflows/v4/config"
+	"github.com/argoproj/argo-workflows/v4/util/logging"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
+)
+
+// fvValidActors is a valid `actors` value.
+func fvValidActors(t *testing.T) string {
+	v, err := yaml.Marshal(testActorsConfig())
+	require.NoError(t, err)
+	return string(v)
+}
+
+// fvConfigApplied is what the child process prints once the configuration is
+// applied and the controller runs on. The child's exit status is not used for
+// that: under -race, an upstream race between applyConfig (controller.go
+// wfc.Config = *c) and the informers' tweakWatchRequestListOptions, the same
+// at 5f6c9e08a, can end it with status 66.
+const fvConfigApplied = "FV: the configuration is applied"
+
+// fvConfigExits runs updateConfigFromConfigMap with the actors value in a
+// child process, and returns its output and whether it ran on.
+func fvConfigExits(t *testing.T, name, actorsValue string) ([]byte, bool) {
+	if os.Getenv("FV_CHILD") == name {
+		ctx := logging.TestContext(t.Context())
+		cancel, c := newController(ctx)
+		defer cancel()
+		// Agent Substrate is not called at start; the fake stands for it.
+		newActorRuntime = func(*config.ActorsConfig) (actors.Runtime, error) { return fake.New(), nil }
+		c.configController = config.NewController("argo", "workflow-controller-configmap", c.kubeclientset)
+		c.updateConfigFromConfigMap(ctx, &apiv1.ConfigMap{Data: map[string]string{"actors": actorsValue}})
+		fmt.Println(fvConfigApplied)
+		os.Exit(0)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "FV_CHILD="+name)
+	out, _ := cmd.CombinedOutput()
+	return out, strings.Contains(string(out), fvConfigApplied)
+}
+
+// Typo.cfg: a wrong key under `actors` stops the controller, by design, as
+// any other wrong key does.
+func TestFVActorsConfigTypoStopsController(t *testing.T) {
+	out, ranOn := fvConfigExits(t, "typo", "substrate:\n  adress: api.ate-system.svc:443\n")
+	require.False(t, ranOn, string(out))
+	require.Contains(t, string(out), "Failed to parse controller config map")
+}
+
+// Invalid.cfg: a setting that parses but cannot be used stops the
+// controller too, since the re-cut (configureActors).
+func TestFVActorsConfigInvalidStopsController(t *testing.T) {
+	out, ranOn := fvConfigExits(t, "invalid", "substrate:\n  address: api.ate-system.svc:443\n")
+	require.False(t, ranOn, string(out))
+	require.Contains(t, string(out), "invalid actors configuration")
+}
+
+// OnOff.cfg: a valid setting, and none, start the controller.
+func TestFVActorsConfigValidKeepsController(t *testing.T) {
+	out, ranOn := fvConfigExits(t, "valid", fvValidActors(t))
+	require.True(t, ranOn, string(out))
+	out, ranOn = fvConfigExits(t, "unset", "")
+	require.True(t, ranOn, string(out))
+}

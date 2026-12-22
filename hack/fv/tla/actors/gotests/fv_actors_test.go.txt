@@ -1,0 +1,263 @@
+package controller
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
+	"github.com/argoproj/argo-workflows/v4/workflow/common"
+)
+
+const fvActorThenSuspend = `
+metadata:
+  name: actors
+  namespace: default
+  uid: actors-uid
+spec:
+  entrypoint: main
+  templates:
+  - name: main
+    steps:
+    - - {name: actor, template: actor}
+    - - {name: wait, template: wait}
+  - name: actor
+    actor:
+      image: ` + actorImage + `
+      command: [true]
+  - name: wait
+    suspend: {}
+`
+
+// OffNothingLeft.cfg: the workflow's only actor is deleted, then actors are
+// turned off, then the workflow completes. Nothing is left to delete, so the
+// finalizer should go.
+func TestFVActorsOffNothingLeft(t *testing.T) {
+	h := newActorHarness(t, fvActorThenSuspend, fvNoWait)
+	h.runStep("actor")
+	for range 5 {
+		h.reconcile()
+	}
+	require.Empty(t, h.rt.Actors("default"), "the actor is deleted")
+	require.Empty(t, h.stored().Status.Actors, "no actor is left on record")
+	require.Contains(t, h.stored().Finalizers, common.FinalizerActors)
+
+	h.setRuntime(nil, ActorSettings{})
+	h.updateStored(func(wf *wfv1.Workflow) {
+		for id, n := range wf.Status.Nodes {
+			if n.Type == wfv1.NodeTypeSuspend {
+				n.Phase = wfv1.NodeSucceeded
+				n.FinishedAt = metav1.Now()
+				wf.Status.Nodes[id] = n
+			}
+		}
+	})
+	for range 5 {
+		h.reconcile()
+	}
+	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase, "the workflow completes with actors off")
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+}
+
+type panicRuntime struct {
+	actors.Runtime
+	start, del *atomic.Bool
+}
+
+func (r panicRuntime) Start(ctx context.Context, req actors.StartRequest) (actors.StartResult, error) {
+	if r.start.Load() {
+		panic("a bug in the actor runtime driver")
+	}
+	return r.Runtime.Start(ctx, req)
+}
+
+func (r panicRuntime) Delete(ctx context.Context, ref actors.ActorRef) error {
+	if r.del.Load() {
+		panic("a bug in the actor runtime driver")
+	}
+	return r.Runtime.Delete(ctx, ref)
+}
+
+func fvPanicHarness(t *testing.T) (*actorHarness, panicRuntime) {
+	h := newActorHarness(t, fvActorThenSuspend, fvNoWait)
+	rt := panicRuntime{Runtime: h.rt, start: &atomic.Bool{}, del: &atomic.Bool{}}
+	h.setRuntime(rt, ActorSettings{})
+	return h, rt
+}
+
+// PoolPanic.cfg, in the controller: a panic as an actor starts fails its step
+// and ends its workflow, which nothing keeps afterwards.
+func TestFVActorsPanicInStart(t *testing.T) {
+	h, rt := fvPanicHarness(t)
+	rt.start.Store(true)
+	for range 10 {
+		h.reconcile()
+		h.readyAgentIfCreated()
+	}
+	assert.Equal(t, wfv1.NodeError, h.node("actor").Phase)
+	assert.Contains(t, h.node("actor").Message, "panicked")
+	assert.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase, h.stored().Status.Message)
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+}
+
+// A panic as an actor is deleted keeps the finalizer, as the actor is left,
+// and the actor is deleted once the calls work again.
+func TestFVActorsPanicInDelete(t *testing.T) {
+	h, rt := fvPanicHarness(t)
+	rt.del.Store(true)
+	h.runStep("actor")
+	fvApprove(h)
+	for range 5 {
+		h.reconcile()
+	}
+	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
+	require.Contains(t, h.stored().Finalizers, common.FinalizerActors)
+	require.Len(t, h.rt.Actors("default"), 1)
+	rt.del.Store(false)
+	fvRetryCleanupNow(h)
+	for range 5 {
+		h.reconcile()
+	}
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+	assert.Empty(t, h.rt.Actors("default"))
+}
+
+// OffNothingLeft.cfg and OnOff.cfg, NoActorForgotten: actors are turned off, and on again,
+// after each operation of a workflow, with the calls asked for by then made
+// or not. Whenever an actor exists, its workflow has the finalizer. With
+// actors off, a finished workflow has it only if an actor is on record.
+func TestFVActorsNeverForgotten(t *testing.T) {
+	checked, kept, released := 0, 0, 0
+	for at := range 14 {
+		for _, made := range []bool{true, false} {
+			h := newActorHarness(t, fvActorThenSuspend, fvNoWait)
+			check := func() {
+				wf := h.stored()
+				checked++
+				if len(h.rt.Actors("default")) > 0 {
+					require.Contains(t, wf.Finalizers, common.FinalizerActors, "off after %d, calls made %v", at, made)
+				}
+			}
+			step := func() {
+				h.reconcileOnce()
+				h.readyAgentIfCreated()
+				if n := h.stored().Status.Nodes.FindByDisplayName("actor"); n != nil && n.ActorTask != nil && !n.Fulfilled() {
+					h.handOut(n.ID)
+					h.complete(n.ID, wfv1.NodeSucceeded, "")
+				}
+				fvApprove(h)
+				check()
+			}
+			for i := range at {
+				step()
+				if made || i < at-1 {
+					h.runCalls()
+					check()
+				}
+			}
+			h.setRuntime(nil, ActorSettings{})
+			for range 5 {
+				step()
+			}
+			wf := h.stored()
+			require.True(t, wf.Status.Phase.Completed(), "off after %d: %s", at, wf.Status.Phase)
+			if hasActorsFinalizer(wf) {
+				kept++
+				require.NotEmpty(t, wf.Status.Actors, "off after %d, calls made %v", at, made)
+			} else {
+				released++
+			}
+			h.setRuntime(h.rt, ActorSettings{})
+			fvRetryCleanupNow(h)
+			for range 6 {
+				step()
+				h.runCalls()
+			}
+			require.Empty(t, h.rt.Actors("default"), "on again after %d", at)
+			require.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+		}
+	}
+	t.Logf("%d checks; with actors off, the finalizer was kept %d times and released %d", checked, kept, released)
+	require.Positive(t, kept)
+	require.Positive(t, released)
+}
+
+// fvNoWait shortens the grace period of an interrupted step to nothing, as
+// tests of the code do. Cleanup waits for it, by design.
+var fvNoWait = actorTimings{grace: 0, slack: 0}
+
+// fvRetryCleanupNow forgets the workflow's blocked cleanup, which is otherwise
+// tried again after actorCleanupRetryInterval, by design.
+func fvRetryCleanupNow(h *actorHarness) {
+	h.controller.actorRuntime.cleanupDone(h.stored().UID)
+}
+
+// fvApprove ends the workflow's suspend step, if it has started.
+func fvApprove(h *actorHarness) {
+	h.updateStored(func(wf *wfv1.Workflow) {
+		for id, n := range wf.Status.Nodes {
+			if n.Type == wfv1.NodeTypeSuspend && !n.Fulfilled() {
+				n.Phase, n.FinishedAt = wfv1.NodeSucceeded, metav1.Now()
+				wf.Status.Nodes[id] = n
+			}
+		}
+	})
+}
+
+// OnOffInvalid.cfg, P3: with a step's task out, turning actors off ends the
+// step with a clear error, and the workflow completes. The finalizer stays, by
+// design, as an actor is left, and the Warning event says to remove it by
+// hand. Turning actors on again deletes the actor and releases the finalizer.
+func TestFVActorsOffWhileRunning(t *testing.T) {
+	h := newActorHarness(t, fvActorThenSuspend, fvNoWait)
+	rt := h.rt
+	node := h.dispatch("actor")
+	h.handOut(node.ID)
+	h.reconcile()
+	h.setRuntime(nil, ActorSettings{})
+	for range 5 {
+		h.reconcile()
+	}
+	wf := h.stored()
+	assert.True(t, wf.Status.Phase.Completed(), "phase %s", wf.Status.Phase)
+	assert.Equal(t, wfv1.NodeError, h.node("actor").Phase)
+	assert.Contains(t, h.node("actor").Message, actorRuntimeNotConfiguredMessage)
+	assert.Contains(t, wf.Finalizers, common.FinalizerActors, "an actor is left in the runtime")
+	assert.True(t, onlyActorsLeft(wf), "it holds no place in the parallelism")
+	assert.Contains(t, cleanupBlockedEvent(h.events()), "removed by hand")
+	require.Len(t, rt.Actors("default"), 1)
+	h.setRuntime(rt, ActorSettings{})
+	fvRetryCleanupNow(h)
+	for range 5 {
+		h.reconcile()
+	}
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+	assert.Empty(t, rt.Actors("default"))
+}
+
+// A started actor workflow that waits for a runtime that never answers keeps
+// its place in the controller's parallelism.
+func TestFVActorsHangHoldsParallelism(t *testing.T) {
+	h := newActorHarness(t, fvActorThenSuspend, func(c *WorkflowController) { c.Config.Parallelism = 1 })
+	throttler := h.controller.throttler
+	throttler.Add("default/actors", 0, time.Now())
+	require.True(t, throttler.Admit("default/actors"))
+	throttler.Add("default/pods-only", 0, time.Now())
+	for range 10 {
+		h.reconcileOnce()
+		h.readyAgentIfCreated()
+		h.processStored()
+	}
+	require.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase)
+	require.Equal(t, wfv1.NodePending, h.node("actor").Phase, h.node("actor").Message)
+	assert.False(t, throttler.Admit("default/pods-only"), "a known limit: a new workflow without actor steps waits for its place")
+}
+
+var _ = fake.New

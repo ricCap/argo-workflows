@@ -1,0 +1,176 @@
+package controller
+
+import (
+	"errors"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	apierr "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
+
+	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	wffake "github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned/fake"
+	wfutil "github.com/argoproj/argo-workflows/v4/workflow/util"
+)
+
+// fvResourceVersions makes the fake API server keep resource versions for
+// workflows as the real one does: each write gets a new one, and an update
+// that names an older one fails with a conflict, so the controller merges its
+// change onto the workflow as stored (reapplyUpdate).
+func fvResourceVersions(t *testing.T, h *actorHarness) {
+	c := h.controller.wfclientset.(*wffake.Clientset)
+	gvr := wfv1.SchemeGroupVersion.WithResource("workflows")
+	var mu sync.Mutex
+	next := 1
+	bump := func(wf *wfv1.Workflow) {
+		next++
+		wf.ResourceVersion = strconv.Itoa(next)
+	}
+	c.PrependReactor("update", "workflows", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		wf := action.(k8stesting.UpdateAction).GetObject().(*wfv1.Workflow)
+		cur, err := c.Tracker().Get(gvr, wf.Namespace, wf.Name)
+		if err != nil {
+			return true, nil, err
+		}
+		if cur.(*wfv1.Workflow).ResourceVersion != wf.ResourceVersion {
+			return true, nil, apierr.NewConflict(gvr.GroupResource(), wf.Name, errors.New("the object has been modified"))
+		}
+		bump(wf)
+		return false, nil, nil
+	})
+	wf := h.stored()
+	bump(wf)
+	require.NoError(t, c.Tracker().Update(gvr, wf, wf.Namespace))
+}
+
+// fvSnapshots runs n reconciles, and returns the workflow as stored before
+// each, and after the last.
+func fvSnapshots(h *actorHarness, n int) []*wfv1.Workflow {
+	var snaps []*wfv1.Workflow
+	for range n {
+		snaps = append(snaps, h.stored().DeepCopy())
+		h.reconcile()
+		if h.wf.Status.Phase == "" {
+			h.handOutAll()
+		}
+	}
+	return append(snaps, h.stored().DeepCopy())
+}
+
+// handOutAll hands out and completes every actor step that waits for argo-agent.
+func (h *actorHarness) handOutAll() {
+	h.readyAgentIfCreated()
+	for _, n := range h.stored().Status.Nodes {
+		if n.Type == wfv1.NodeTypeActor && n.Phase == wfv1.NodePending {
+			if set := ts(h); set == nil {
+				continue
+			} else if _, ok := set.Spec.Tasks[n.ID]; ok {
+				h.handOut(n.ID)
+				h.complete(n.ID, wfv1.NodeSucceeded, "")
+			}
+		}
+	}
+}
+
+func ts(h *actorHarness) *wfv1.WorkflowTaskSet {
+	t, err := h.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskSets(h.wf.Namespace).Get(h.ctx(), h.wf.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil
+	}
+	return t
+}
+
+// fvForgotten is the actors that exist in the runtime but are on no record of
+// the stored workflow.
+func fvForgotten(h *actorHarness) []string {
+	recorded := map[string]bool{}
+	for _, r := range h.stored().Status.Actors {
+		recorded[r.Name] = true
+	}
+	var out []string
+	for _, a := range h.rt.Actors("default") {
+		if !recorded[a] {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// fvStarts is the names of the actors started so far.
+func fvStarts(h *actorHarness) []string {
+	h.starts.mu.Lock()
+	defer h.starts.mu.Unlock()
+	var out []string
+	for _, r := range h.starts.reqs {
+		if !slices.Contains(out, r.Actor.Name) {
+			out = append(out, r.Actor.Name)
+		}
+	}
+	return out
+}
+
+// TestFVActorsStaleCopy checks the claim that an actor is never started from
+// a stale copy of its workflow, since its record must be in the copy that was
+// read: after k reconciles, one operation reads the copy stored before
+// reconcile i < k, then the workflow goes on. No actor may be started that is
+// on no record of the stored workflow, and none may be left in the runtime
+// unrecorded.
+//
+// "queued" hands the stale copy to processNextItem, whose isOutdated check
+// should skip it. "leader" does the same once the controller has forgotten the
+// versions it wrote, as a new leader has written none: actorsCopyOutdated
+// should skip the copy, or mergeLosesActors refuse its write. "direct" operates
+// a copy without the actors finalizer, which actorsCopyOutdated lets through, so
+// only mergeLosesActors is left. A copy with the finalizer never gets that far:
+// operated directly, it would start an actor deleted since again.
+func TestFVActorsStaleCopy(t *testing.T) {
+	const n = 8
+	for _, mode := range []string{"queued", "leader", "direct"} {
+		for k := 1; k <= n; k++ {
+			for i := range k {
+				h := newActorHarness(t, fvActorThenSuspend, fvNoWait)
+				fvResourceVersions(t, h)
+				snaps := fvSnapshots(h, k)
+				stale := snaps[i]
+				if mode == "direct" && hasActorsFinalizer(stale) {
+					continue
+				}
+				ctx := h.ctx()
+				switch mode {
+				case "queued", "leader":
+					if mode == "leader" {
+						h.controller.lastWrittenVersions.mutex.Lock()
+						clear(h.controller.lastWrittenVersions.versions)
+						h.controller.lastWrittenVersions.mutex.Unlock()
+					}
+					un, err := wfutil.ToUnstructured(stale)
+					require.NoError(t, err)
+					require.NoError(t, h.controller.wfInformer.GetIndexer().Update(un))
+					h.controller.wfQueue.Add(stale.Namespace + "/" + stale.Name)
+					h.controller.processNextItem(ctx)
+				case "direct":
+					woc := newWorkflowOperationCtx(ctx, stale.DeepCopy(), h.controller)
+					woc.operate(ctx)
+				}
+				h.runCalls()
+				fvSnapshots(h, 4)
+				recorded := map[string]bool{}
+				for _, r := range h.stored().Status.Actors {
+					recorded[r.Name] = true
+				}
+				started := fvStarts(h)
+				t.Logf("%s k=%d i=%d: started %v, records %d, phase %s", mode, k, i, started, len(h.stored().Status.Actors), h.stored().Status.Phase)
+				assert.Empty(t, fvForgotten(h), "%s k=%d i=%d: an actor is in the runtime but on no record", mode, k, i)
+				assert.LessOrEqual(t, len(started), 1, "%s k=%d i=%d: the step's actor was started under more than one name", mode, k, i)
+			}
+		}
+	}
+}
