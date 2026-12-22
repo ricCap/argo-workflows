@@ -20,7 +20,6 @@ import (
 
 // ActorsConfig configures actor templates: steps that run in long-lived actors, which keep their memory, processes and files between steps, instead of in pods.
 // Its actor runtime is Agent Substrate.
-// It is not part of the workflow controller's configuration: the workflow controller has no actor runtime, so it refuses every workflow with an actor template.
 //
 // BETA: can change incompatibly between minor releases.
 type ActorsConfig struct {
@@ -220,8 +219,22 @@ func (c *ActorsConfig) AdminHosts() (key string, admits func(host string, port i
 	}
 }
 
+// WithExecutorImage returns a copy of c whose actors.substrate.executorImage
+// is image, the workflow controller's executor image, when c sets none.
+func (c *ActorsConfig) WithExecutorImage(image string) *ActorsConfig {
+	if c == nil || c.Substrate == nil || c.Substrate.ExecutorImage != "" {
+		return c
+	}
+	out := *c
+	substrate := *c.Substrate
+	substrate.ExecutorImage = image
+	out.Substrate = &substrate
+	return &out
+}
+
 // Validate rejects a missing or malformed setting. A nil config is valid. An
-// unset actors.substrate.executorImage is an error.
+// unset actors.substrate.executorImage is an error: call WithExecutorImage
+// first.
 func (c *ActorsConfig) Validate() error {
 	if c == nil {
 		return nil
