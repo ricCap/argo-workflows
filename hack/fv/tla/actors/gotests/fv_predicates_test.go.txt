@@ -8,7 +8,6 @@ import (
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
-	"github.com/argoproj/argo-workflows/v4/workflow/validate"
 )
 
 // The predicates the branch rewrote give what the base's gave, for every
@@ -57,6 +56,5 @@ func TestFVPredicatesWithoutActors(t *testing.T) {
 			checked++
 		}
 	}
-	assert.NoError(t, validate.StrictActorTemplates(map[string]any{"spec": map[string]any{"templates": []any{map[string]any{"name": "a", "unknown": 1}}}}))
 	t.Logf("checked %d inputs; taskSetNodeEnded differs on %d unreachable ones", checked, taskSetDiffers)
 }

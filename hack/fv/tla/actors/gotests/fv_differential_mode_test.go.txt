@@ -5,24 +5,17 @@ import (
 	"os"
 
 	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
-	"github.com/argoproj/argo-workflows/v4/workflow/validate"
 )
 
 // FV_ACTORS: "" is no `actors` configuration, as updateConfig leaves it;
-// "hang" is a configured runtime that never answers a call; "invalid" is a
-// configuration that cannot be used.
+// "hang" is a configured runtime that never answers a call. A configuration
+// that cannot be used stops the controller since the re-cut, so has no mode.
 func init() {
 	fvSetup = func(ctx context.Context, c *WorkflowController) {
-		switch os.Getenv("FV_ACTORS") {
-		case "hang":
+		if os.Getenv("FV_ACTORS") == "hang" {
 			rt := fake.New()
-			rt.AddNamespace("default", "argo-default")
+			rt.AddNamespace("default")
 			c.SetActorRuntime(ctx, fake.NewGated(rt), ActorSettings{})
-			c.validateOpts = validate.Opts{ActorRuntime: &validate.ActorRuntimeInfo{Configured: true, Namespaces: map[string]validate.ActorNamespaceLimits{"default": {}}}}
-		case "invalid":
-			c.validateOpts = validate.Opts{ActorRuntime: &validate.ActorRuntimeInfo{Reason: "the configuration is invalid"}}
-		default:
-			c.validateOpts = validate.Opts{ActorRuntime: &validate.ActorRuntimeInfo{}}
 		}
 	}
 }

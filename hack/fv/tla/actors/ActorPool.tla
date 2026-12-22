@@ -1,24 +1,35 @@
 ------------------------------ MODULE ActorPool ------------------------------
 (***************************************************************************)
 (* Isolation of workflows without actor steps from Agent Substrate, with   *)
-(* the actor pool the controller has at pipekit/argo-workflows             *)
-(* cuts-absorb-v2, 5d47dc4f7. All file:line references are to that commit. *)
+(* the actor pool of the re-cut stack, at 74260ee28. References are to     *)
+(* workflow/controller at that commit.                                     *)
 (*                                                                         *)
 (*   queue    wfQueue: a key is queued at most once, and a key a worker    *)
-(*            processes is not given to another worker until Done           *)
-(*            (workflow/controller/controller.go:1104-1108).               *)
+(*            processes is not given to another worker until Done.         *)
 (*   op       One operation takes the runtime and its pool when it starts  *)
-(*            (actor.go:222 forOperation), and asks the pool for calls     *)
-(*            (actorcalls/pool.go:162 do). It never waits for an answer.   *)
-(*   pool     PoolSize goroutines make the calls (pool.go:224 work), at    *)
-(*            most one per actor (pool.go:167-181), and queue the workflow *)
-(*            once a call returns (pool.go:255).                           *)
-(*   breaker  actorcalls/breaker.go: an unavailable answer opens it, then  *)
-(*            one probe goes through. The window does not double here.     *)
-(*   reload   SetActorRuntime (actor.go:162-179) puts the new pool in      *)
-(*            place, then stops the old one, waits for its goroutines      *)
-(*            (pool.go:121-137), and queues the workflows whose calls were *)
-(*            lost. Reloading to no runtime turns actors off.              *)
+(*            (actor.go:216 forOperation), and asks the pool for calls     *)
+(*            (actorcalls/pool.go do). It never waits for an answer.       *)
+(*   pool     POOL_SIZE goroutines make the calls (pool.go:235 work), at   *)
+(*            most one per actor, and queue the workflow once a call       *)
+(*            returns (pool.go:261). The code has two lanes, 16 goroutines *)
+(*            for start, suspend and checkpoint and 8 for the rest: each   *)
+(*            is a pool as modelled, and neither is used by a workflow     *)
+(*            without actor steps.                                         *)
+(*   requeue  RATE_LIMITED = TRUE is the re-cut: a returned call queues    *)
+(*            its workflow later, not at once: AddRateLimited after        *)
+(*            requeueTime at 74260ee28 (actor.go:270), and since 4a9e2a2c7 *)
+(*            AddAfter 1s, or requeueTime if the call failed               *)
+(*            (enqueueActorCallReturned). Here, a timer of any length.     *)
+(*   breaker  BREAKER = TRUE is the breaker of 5d47dc4f7 (cut since):      *)
+(*            an unavailable answer opens it, then one probe goes through. *)
+(*   reload   SetActorRuntime (actor.go:135-157) puts the new pool in      *)
+(*            place, then stops the old one, waits for its goroutines,     *)
+(*            and queues the workflows whose calls were dropped, at once.  *)
+(*            Reloading to no runtime turns actors off. Stop is final.     *)
+(*            Losing leadership (stopPool, actor.go:203) queues nothing:   *)
+(*            it cancels the process's context (cmd/workflow-controller/   *)
+(*            main.go:98, 187), so the process ends, and the next leader   *)
+(*            lists every workflow. It is not modelled.                    *)
 (*                                                                         *)
 (* Each actor workflow has one actor here, and its step needs one call.    *)
 (*                                                                         *)
@@ -31,9 +42,9 @@
 (* pool without queueing their workflows. Both are wrong on purpose: they  *)
 (* show that the invariants can fail.                                      *)
 (*                                                                         *)
-(* PANICS = TRUE lets any call panic. PANIC_RECOVERED = TRUE is the code   *)
-(* since 5d47dc4f7: the panic is the call's error (pool.go:265 make), not  *)
-(* retried. FALSE is the code at b63f4e976: it ends the controller.        *)
+(* PANICS = TRUE lets any call panic. PANIC_RECOVERED = TRUE is the code:  *)
+(* the panic is the call's error (pool.go make), not retried. FALSE is the *)
+(* code at b63f4e976: it ends the controller.                              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -43,7 +54,8 @@ CONSTANTS
     RELOADS,          \* how often the runtime may be replaced or removed
     MAX_TIME,
     INLINE_CALLS, STOP_REQUEUES,
-    PANICS, PANIC_RECOVERED
+    PANICS, PANIC_RECOVERED,
+    BREAKER, RATE_LIMITED
 
 Wfs == PodWfs \cup ActorWfs
 
@@ -113,10 +125,10 @@ OperatePod(w) ==
     /\ wk' = [wk EXCEPT ![w] = Idle]
     /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step, up>>
 
-Refused == brk.open /\ (now < brk.until \/ brk.probeOut)
+Refused == BREAKER /\ brk.open /\ (now < brk.until \/ brk.probeOut)
 
 \* The operation of an actor workflow, at its call: startActorStep
-\* (actor.go:598-711), Pool.do (pool.go:162-194).
+\* (actor.go:638), Pool.do.
 OperateActor(w) ==
     LET a == wk[w].key
         g == wk[w].gen
@@ -130,14 +142,13 @@ OperateActor(w) ==
           /\ UNCHANGED <<timer, call, brk, step>>
        \/ /\ step[a] \in {"new", "wait"}
           /\ IF g = 0
-             THEN \* actorRuntimeNotConfiguredMessage (actor.go:602, 504)
+             THEN \* actorRuntimeNotConfiguredMessage (actor.go:638)
                   /\ step' = [step EXCEPT ![a] = "error"]
                   /\ wk' = [wk EXCEPT ![w] = Idle]
                   /\ UNCHANGED <<timer, call, brk>>
              ELSE IF mine /\ call[a].st = "done"
-             THEN \* the outcome is taken (pool.go:169); an unavailable one
-                  \* is transient, and queues the workflow with backoff
-                  \* (operator.go:3834)
+             THEN \* the outcome is taken; an unavailable one is
+                  \* transient, and queues the workflow with backoff
                   /\ call' = [call EXCEPT ![a] = NoCall]
                   /\ IF call[a].unavail
                      THEN retry /\ step' = [step EXCEPT ![a] = "wait"]
@@ -146,20 +157,20 @@ OperateActor(w) ==
                   /\ wk' = [wk EXCEPT ![w] = Idle]
                   /\ UNCHANGED brk
              ELSE IF mine
-             THEN \* pending: the pool queues the workflow (pool.go:179)
+             THEN \* pending: the pool queues the workflow when the call returns
                   /\ step' = [step EXCEPT ![a] = "wait"]
                   /\ wk' = [wk EXCEPT ![w] = Idle]
                   /\ UNCHANGED <<timer, call, brk>>
              ELSE IF g # gen \/ Refused
-             THEN \* "being replaced" (pool.go:182), or the breaker's
-                  \* refusal (pool.go:185): both transient
+             THEN \* "being replaced" (errStopped), or the breaker's
+                  \* refusal (BREAKER): both transient
                   /\ retry
                   /\ step' = [step EXCEPT ![a] = "wait"]
                   /\ wk' = [wk EXCEPT ![w] = Idle]
                   /\ UNCHANGED <<call, brk>>
-             ELSE \* queued for the pool (pool.go:189-193)
-                  /\ call' = [call EXCEPT ![a] = [NoCall EXCEPT !.st = "queued", !.gen = g, !.probe = brk.open]]
-                  /\ brk' = IF brk.open THEN [brk EXCEPT !.probeOut = TRUE] ELSE brk
+             ELSE \* queued for the pool
+                  /\ call' = [call EXCEPT ![a] = [NoCall EXCEPT !.st = "queued", !.gen = g, !.probe = BREAKER /\ brk.open]]
+                  /\ brk' = IF BREAKER /\ brk.open THEN [brk EXCEPT !.probeOut = TRUE] ELSE brk
                   /\ step' = [step EXCEPT ![a] = "wait"]
                   /\ wk' = IF INLINE_CALLS THEN [wk EXCEPT ![w].waits = TRUE] ELSE [wk EXCEPT ![w] = Idle]
                   /\ UNCHANGED timer
@@ -172,7 +183,7 @@ InlineReturn(w) ==
     /\ wk' = [wk EXCEPT ![w].waits = FALSE]
     /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step, podDone, up>>
 
-\* A pool goroutine takes a call (pool.go:234) and makes it. Substrate
+\* A pool goroutine takes a call (pool.go:235) and makes it. Substrate
 \* answers after d ticks, or never: then the call times out, unavailable.
 PoolCall(a) ==
     /\ call[a].st = "queued"
@@ -185,23 +196,26 @@ PoolCall(a) ==
        \/ call' = [call EXCEPT ![a].st = "flight", ![a].until = now + CALL_TIMEOUT, ![a].unavail = TRUE]
     /\ UNCHANGED <<now, queued, enqAt, timer, wk, gen, lastGen, lost, brk, step, podDone, up>>
 
-\* The call returns: Breaker.Record, then requeue (pool.go:247-258). A panic
-\* counts as an answer.
+\* The call returns: its outcome is kept, then requeue (pool.go:250-261). A
+\* panic counts as an answer.
 PoolReturn(a) ==
     /\ call[a].st = "flight"
     /\ now >= call[a].until
     /\ call' = [call EXCEPT ![a].st = "done"]
-    /\ brk' = CASE call[a].unavail /\ (call[a].probe \/ ~brk.open) ->
+    /\ brk' = CASE ~BREAKER -> brk
+               []   call[a].unavail /\ (call[a].probe \/ ~brk.open) ->
                      [open |-> TRUE, until |-> now + BREAKER_WINDOW, probeOut |-> FALSE]
                []   ~call[a].unavail /\ call[a].probe -> Closed
                []   OTHER -> brk
-    /\ Queue({a})
+    /\ IF RATE_LIMITED
+       THEN timer' = [timer EXCEPT ![a] = TRUE] /\ UNCHANGED <<queued, enqAt>>
+       ELSE Queue({a}) /\ UNCHANGED timer
     /\ up' = (up /\ (call[a].panic => PANIC_RECOVERED))
-    /\ UNCHANGED <<now, timer, wk, gen, lastGen, lost, step, podDone>>
+    /\ UNCHANGED <<now, wk, gen, lastGen, lost, step, podDone>>
 
 \* A configuration reload replaces the runtime (g > 0) or removes it
 \* (g = 0): the new pool is in place, and the old one dropped its calls that
-\* have not returned (pool.go:121-133). An outcome nobody took is lost too:
+\* have not returned (pool.go Stop). An outcome nobody took is lost too:
 \* its workflow has been queued.
 Reload ==
     /\ lastGen <= RELOADS
@@ -216,14 +230,14 @@ Reload ==
     /\ UNCHANGED <<now, queued, enqAt, timer, wk, step, podDone, up>>
 
 \* Stop has returned: SetActorRuntime queues the lost calls' workflows
-\* (actor.go:175-177).
+\* (actor.go:153-156).
 Stopped ==
     /\ lost # {}
     /\ lost' = {}
     /\ IF STOP_REQUEUES THEN Queue(lost) ELSE UNCHANGED <<queued, enqAt>>
     /\ UNCHANGED <<now, timer, wk, gen, lastGen, call, brk, step, podDone, up>>
 
-\* woc.requeue's backoff is over.
+\* woc.requeue's backoff, or AddRateLimited's wait, is over.
 Timer(a) ==
     /\ timer[a]
     /\ timer' = [timer EXCEPT ![a] = FALSE]
