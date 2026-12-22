@@ -125,22 +125,32 @@ func fvStarts(h *actorHarness) []string {
 // unrecorded.
 //
 // "queued" hands the stale copy to processNextItem, whose isOutdated check
-// should skip it. "direct" operates it without that check, as the controller
-// does when it has written no version of the workflow (a new leader, whose
-// informer lists a copy that is not the latest), or when resource versions
-// cannot be compared (isOutdated). Its write then conflicts, and is merged.
+// should skip it. "leader" does the same once the controller has forgotten the
+// versions it wrote, as a new leader has written none: actorsCopyOutdated
+// should skip the copy, or mergeLosesActors refuse its write. "direct" operates
+// a copy without the actors finalizer, which actorsCopyOutdated lets through, so
+// only mergeLosesActors is left. A copy with the finalizer never gets that far:
+// operated directly, it would start an actor deleted since again.
 func TestFVActorsStaleCopy(t *testing.T) {
 	const n = 8
-	for _, mode := range []string{"queued", "direct"} {
+	for _, mode := range []string{"queued", "leader", "direct"} {
 		for k := 1; k <= n; k++ {
 			for i := range k {
 				h := newActorHarness(t, fvActorThenSuspend, fvNoWait)
 				fvResourceVersions(t, h)
 				snaps := fvSnapshots(h, k)
 				stale := snaps[i]
+				if mode == "direct" && hasActorsFinalizer(stale) {
+					continue
+				}
 				ctx := h.ctx()
 				switch mode {
-				case "queued":
+				case "queued", "leader":
+					if mode == "leader" {
+						h.controller.lastWrittenVersions.mutex.Lock()
+						clear(h.controller.lastWrittenVersions.versions)
+						h.controller.lastWrittenVersions.mutex.Unlock()
+					}
 					un, err := wfutil.ToUnstructured(stale)
 					require.NoError(t, err)
 					require.NoError(t, h.controller.wfInformer.GetIndexer().Update(un))

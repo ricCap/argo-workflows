@@ -1,32 +1,32 @@
 ------------------------------ MODULE ActorPool ------------------------------
 (***************************************************************************)
 (* Isolation of workflows without actor steps from Agent Substrate, with   *)
-(* the actor pool of the re-cut stack, at 74260ee28. References are to     *)
-(* workflow/controller at that commit.                                     *)
+(* the actor pool, in feat/agent-substrate-actor-templates at 292a024e6.   *)
+(* References are to workflow/controller at that commit.                   *)
 (*                                                                         *)
 (*   queue    wfQueue: a key is queued at most once, and a key a worker    *)
 (*            processes is not given to another worker until Done.         *)
 (*   op       One operation takes the runtime and its pool when it starts  *)
-(*            (actor.go:216 forOperation), and asks the pool for calls     *)
+(*            (actor.go:227 forOperation), and asks the pool for calls     *)
 (*            (actorcalls/pool.go do). It never waits for an answer.       *)
-(*   pool     POOL_SIZE goroutines make the calls (pool.go:235 work), at   *)
+(*   pool     POOL_SIZE goroutines make the calls (pool.go:272 work), at   *)
 (*            most one per actor, and queue the workflow once a call       *)
-(*            returns (pool.go:261). The code has two lanes, 16 goroutines *)
+(*            returns (pool.go:300). The code has two lanes, 16 goroutines *)
 (*            for start, suspend and checkpoint and 8 for the rest: each   *)
 (*            is a pool as modelled, and neither is used by a workflow     *)
 (*            without actor steps.                                         *)
-(*   requeue  RATE_LIMITED = TRUE is the re-cut: a returned call queues    *)
-(*            its workflow later, not at once: AddRateLimited after        *)
-(*            requeueTime at 74260ee28 (actor.go:270), and since 4a9e2a2c7 *)
-(*            AddAfter 1s, or requeueTime if the call failed               *)
-(*            (enqueueActorCallReturned). Here, a timer of any length.     *)
+(*   requeue  RATE_LIMITED = TRUE is the code: a returned call queues its  *)
+(*            workflow later, not at once: after 1s, or requeueTime if the *)
+(*            call is made again (enqueueActorCallReturned, actor.go:306). *)
+(*            Here, a timer of any length. The poll of a running actor may *)
+(*            queue nothing: ActorPoll.tla.                                *)
 (*   breaker  BREAKER = TRUE is the breaker of 5d47dc4f7 (cut since):      *)
 (*            an unavailable answer opens it, then one probe goes through. *)
-(*   reload   SetActorRuntime (actor.go:135-157) puts the new pool in      *)
+(*   reload   SetActorRuntime (actor.go:146-166) puts the new pool in      *)
 (*            place, then stops the old one, waits for its goroutines,     *)
 (*            and queues the workflows whose calls were dropped, at once.  *)
 (*            Reloading to no runtime turns actors off. Stop is final.     *)
-(*            Losing leadership (stopPool, actor.go:203) queues nothing:   *)
+(*            Losing leadership (stopPool, actor.go:214) queues nothing:   *)
 (*            it cancels the process's context (cmd/workflow-controller/   *)
 (*            main.go:98, 187), so the process ends, and the next leader   *)
 (*            lists every workflow. It is not modelled.                    *)
@@ -109,8 +109,8 @@ Event(k) ==
     /\ Queue({k})
     /\ UNCHANGED <<now, timer, wk, gen, lastGen, call, lost, brk, step, podDone, up>>
 
-\* processNextItem (controller.go:1104), newWorkflowOperationCtx
-\* (operator.go:248), which takes the runtime.
+\* processNextItem (controller.go:1109), newWorkflowOperationCtx
+\* (operator.go:245), which takes the runtime.
 Get(w) ==
     /\ wk[w].key = NoKey
     /\ \E k \in Gettable :
@@ -128,7 +128,7 @@ OperatePod(w) ==
 Refused == BREAKER /\ brk.open /\ (now < brk.until \/ brk.probeOut)
 
 \* The operation of an actor workflow, at its call: startActorStep
-\* (actor.go:638), Pool.do.
+\* (actor.go:695), Pool.do.
 OperateActor(w) ==
     LET a == wk[w].key
         g == wk[w].gen
@@ -142,7 +142,7 @@ OperateActor(w) ==
           /\ UNCHANGED <<timer, call, brk, step>>
        \/ /\ step[a] \in {"new", "wait"}
           /\ IF g = 0
-             THEN \* actorRuntimeNotConfiguredMessage (actor.go:638)
+             THEN \* actorRuntimeNotConfiguredMessage (actor.go:665)
                   /\ step' = [step EXCEPT ![a] = "error"]
                   /\ wk' = [wk EXCEPT ![w] = Idle]
                   /\ UNCHANGED <<timer, call, brk>>
@@ -183,7 +183,7 @@ InlineReturn(w) ==
     /\ wk' = [wk EXCEPT ![w].waits = FALSE]
     /\ UNCHANGED <<now, queued, enqAt, timer, gen, lastGen, call, lost, brk, step, podDone, up>>
 
-\* A pool goroutine takes a call (pool.go:235) and makes it. Substrate
+\* A pool goroutine takes a call (pool.go:272) and makes it. Substrate
 \* answers after d ticks, or never: then the call times out, unavailable.
 PoolCall(a) ==
     /\ call[a].st = "queued"
@@ -196,7 +196,7 @@ PoolCall(a) ==
        \/ call' = [call EXCEPT ![a].st = "flight", ![a].until = now + CALL_TIMEOUT, ![a].unavail = TRUE]
     /\ UNCHANGED <<now, queued, enqAt, timer, wk, gen, lastGen, lost, brk, step, podDone, up>>
 
-\* The call returns: its outcome is kept, then requeue (pool.go:250-261). A
+\* The call returns: its outcome is kept, then requeue (pool.go:289-301). A
 \* panic counts as an answer.
 PoolReturn(a) ==
     /\ call[a].st = "flight"
@@ -230,7 +230,7 @@ Reload ==
     /\ UNCHANGED <<now, queued, enqAt, timer, wk, step, podDone, up>>
 
 \* Stop has returned: SetActorRuntime queues the lost calls' workflows
-\* (actor.go:153-156).
+\* (actor.go:162-164).
 Stopped ==
     /\ lost # {}
     /\ lost' = {}

@@ -1,9 +1,8 @@
 --------------------------- MODULE ActorLifecycle ---------------------------
 (***************************************************************************)
 (* Turning actor templates on and off, with a configuration that can be    *)
-(* wrong, on the re-cut stack: commits 1-4 at 74260ee28, and the           *)
-(* configuration wiring of commit 5 at 17e95a13c. References are to        *)
-(* workflow/controller at 74260ee28 unless they name 17e95a13c.            *)
+(* wrong, in feat/agent-substrate-actor-templates at 292a024e6. References *)
+(* are to workflow/controller at that commit.                              *)
 (*                                                                         *)
 (*   cfg      the `actors` key of workflow-controller-configmap:           *)
 (*            "unset", "good", "invalid" (it parses, but cannot be used:   *)
@@ -12,13 +11,13 @@
 (*            yaml.UnmarshalStrict, for the whole ConfigMap,               *)
 (*            config/controller.go:55).                                    *)
 (*   rt       the runtime the controller runs with: configureActors        *)
-(*            (17e95a13c actor_config.go:57-84).                           *)
+(*            (actor_config.go:58).                                        *)
 (*   up       the controller runs. A ConfigMap that does not parse exits   *)
-(*            it (17e95a13c controller.go:912-917), and since the re-cut   *)
+(*            it (controller.go:915-921), and since the re-cut             *)
 (*            so does one that cannot be used: configureActors returns an  *)
-(*            error (actor_config.go:69-75), and updateConfig              *)
-(*            (17e95a13c config.go:85) is fatal (controller.go:922-926 on  *)
-(*            a reload, :898-903 at start). It is restarted into the same. *)
+(*            error (actor_config.go:70-78), and updateConfig              *)
+(*            (config.go:85) is fatal (applyConfig, controller.go:925, on  *)
+(*            a reload and at start). It is restarted into the same.       *)
 (*   ver      "new", or "old": a version without actor templates, whose    *)
 (*            strict parsing refuses `actors` itself.                      *)
 (*   pod      a workflow without actor steps.                              *)
@@ -73,8 +72,8 @@ Init ==
     /\ started = FALSE
 
 \* The administrator edits the ConfigMap; the informer applies it
-\* (17e95a13c controller.go:742-750, applyConfig, configureActors). A changed
-\* configuration replaces the runtime (SetActorRuntime, actor.go:135).
+\* (applyConfig, controller.go:925; configureActors). A changed
+\* configuration replaces the runtime (SetActorRuntime, actor.go:146).
 Edit ==
     /\ edits < EDITS
     /\ \E c \in Cfgs \ {cfg} :
@@ -113,9 +112,9 @@ PodStep ==
     /\ UNCHANGED <<ver, up, cfg, rt, edits, wfVars, started>>
 
 \* A workflow with an actor step is submitted once actors are on: validation
-\* refuses it otherwise (actorValidation, actor.go:159). Its first operation
-\* records the actor and adds the finalizer (actorFor, actor.go:828;
-\* addActorRecord, actor.go:423).
+\* refuses it otherwise (actorValidation, actor.go:170). Its first operation
+\* records the actor and adds the finalizer (actorFor, actor.go:910;
+\* addActorRecord, actor.go:473).
 Submit ==
     /\ up /\ rt /\ wf = "absent" /\ ~started
     /\ wf' = "actorStep" /\ left' = TRUE /\ fin' = TRUE /\ started' = TRUE
@@ -124,23 +123,23 @@ Submit ==
 Live == up /\ ver = "new" /\ ~gone
 
 \* The actor is created by a later operation than the one that records it
-\* (actor.go:681).
+\* (actor.go:737).
 StartActor ==
     /\ Live /\ rt /\ wf = "actorStep" /\ left /\ ~exists
     /\ exists' = TRUE
     /\ UNCHANGED <<ver, up, cfg, rt, edits, pod, wf, left, fin, del, byHand, gone, started>>
 
 \* The actor step ends: by its result, or, without a runtime, as Error
-\* (startActorStep, actor.go:638; pollActors, actor.go:1175).
+\* (startActorStep, actor.go:695; pollActors, actor.go:1256).
 EndActorStep ==
     /\ Live /\ wf = "actorStep"
     /\ wf' = "podStep"
     /\ UNCHANGED <<ver, up, cfg, rt, edits, pod, left, exists, fin, del, byHand, gone, started>>
 
-\* endActorStep (actor.go:1307) deletes an ended step's own actor, or
+\* endActorStep (actor.go:1406) deletes an ended step's own actor, or
 \* finishWorkflowActors a finished workflow's (actor_cleanup.go:62). It needs
 \* the runtime. A keyless record is dropped only once its actor is deleted
-\* (deleteActor, actor.go:1339-1349).
+\* (deleteActor, actor.go:1438-1448).
 DeleteActor ==
     /\ Live /\ rt /\ left /\ wf \in {"podStep", "done"}
     /\ left' = FALSE /\ exists' = FALSE
