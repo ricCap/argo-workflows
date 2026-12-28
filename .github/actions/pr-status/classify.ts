@@ -97,9 +97,18 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
   // not answered since: a push or reply hands the PR back to the reviewer.
   const standing = pr.changesRequested.filter((r) => ctx.maintainers.has(r.by) && r.at > lastAuthor);
   const seen = ctx.state.seen[String(pr.number)] ?? {};
+  // A stale label a bot added since the author last acted or the PR was
+  // reopened means the PR had already waited 28 days by then.
+  const bound = Math.max(lastAuthor.getTime(), pr.lastReopened ? clamp(pr.lastReopened, now).getTime() : 0);
+  const label = pr.labels.includes(STALE_LABEL) ? lastStaleLabel(pr) : null;
+  const labelledWaiting = label !== null && label.byBot && clamp(label.at, now).getTime() >= bound
+    ? new Date(clamp(label.at, now).getTime() - STALE_AFTER_DAYS * DAY_MS)
+    : null;
   // GitHub does not record when a conflict or a failure appeared: the first
-  // day this job saw it stands in, and a first sighting is today.
-  const firstSeen = (iso: string | undefined) => (iso ? clamp(new Date(iso), now) : now);
+  // day this job saw it stands in. A first sighting is today, unless the job
+  // has lost its memory of a PR it labelled: then it is the date the label
+  // implies, so a lost state never takes a label off.
+  const firstSeen = (iso: string | undefined) => (iso ? clamp(new Date(iso), now) : labelledWaiting ?? now);
 
   const blockers: Blocker[] = [];
   // A draft waits from the author's last activity, or from when it was made
@@ -138,9 +147,7 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
   // before the author's last activity or the last reopen: whatever they did
   // since then restarts the clock.
   const earliest = Math.min(...blockers.map((b) => b.since.getTime()));
-  const blockedSince = new Date(
-    Math.max(earliest, lastAuthor.getTime(), pr.lastReopened ? clamp(pr.lastReopened, now).getTime() : 0)
-  );
+  const blockedSince = new Date(Math.max(earliest, bound));
   const waiting = { ...common, blockedSince, waitingDays: daysBetween(blockedSince, now) };
 
   if (waiting.waitingDays < INACTIVE_AFTER_DAYS) {
@@ -241,11 +248,10 @@ function day(d: Date): string {
 }
 
 // The state to remember after this run. A first sighting is recorded as
-// today; a blocker that has gone is forgotten, so it starts again if it comes
+// assess dated it; a blocker that has gone is forgotten, so it starts again if it comes
 // back; while GitHub can't tell (mergeability unknown, checks running) the
 // old date is kept. Closed PRs drop out.
 export function nextState(prev: State, assessments: Assessment[], now: Date, warnedNow: number[] = []): State {
-  const today = day(now);
   const next = emptyState();
   for (const a of assessments) {
     if (a.section === 'bot') continue;
@@ -253,9 +259,12 @@ export function nextState(prev: State, assessments: Assessment[], now: Date, war
     const old = prev.seen[key] ?? {};
     const entry: { conflict?: string; checks?: string } = {};
     const has = (k: string) => a.blockers.some((b) => b.kind === k);
-    if (has('conflict')) entry.conflict = old.conflict ?? today;
+    // A new sighting is recorded as the date assess gave it: today, or the
+    // date a bot's stale label implies.
+    const since = (k: string) => day(a.blockers.find((b) => b.kind === k)!.since);
+    if (has('conflict')) entry.conflict = old.conflict ?? since('conflict');
     else if (a.pr.mergeable === 'UNKNOWN' && old.conflict) entry.conflict = old.conflict;
-    if (has('checks')) entry.checks = old.checks ?? today;
+    if (has('checks')) entry.checks = old.checks ?? since('checks');
     else if (a.checksPending && old.checks) entry.checks = old.checks;
     if (entry.conflict || entry.checks) next.seen[key] = entry;
     const warned = warnedNow.includes(a.pr.number) ? now.toISOString() : prev.warned[key];

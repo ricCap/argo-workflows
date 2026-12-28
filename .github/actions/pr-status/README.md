@@ -43,7 +43,7 @@ Failing unit or E2E tests never count: they are flaky, so they are only a note. 
 
 It never starts before the author's last activity or the PR's last reopening. Dates in the future (a commit with a wrong clock) count as now.
 
-**Author activity** is the PR's creation, the author's comments and reviews, a force-push by the author, and the head commit if the author wrote it, dated by when it was pushed (the first check suite on it), not by its commit date. Comments by others and by bots do not count.
+**Author activity** is the PR's creation, the author's comments and reviews, a force-push by the author, and the author's commits among the latest 20, dated by when they were pushed (the first check suite a push started on them), or by their own date if there is no such suite. Comments by others and by bots do not count.
 
 **Linked issue** means GitHub's own link: a closing keyword (`Fixes #123`) in the PR body, or an issue linked in the sidebar. A `Fixes #123` in the title does not count.
 
@@ -85,7 +85,7 @@ GitHub only lets people without write access reopen a PR they closed themselves.
 
 ## State
 
-What the job must remember between runs is kept in a hidden `<!-- pr-status-state {…} -->` comment at the end of the status issue: for each PR, the first day it saw a merge conflict or a failing check, and when it last warned it. A blocker that clears is forgotten, so its clock starts again if it comes back. If the block is missing or edited, the job reads it as empty: every conflict and failure then counts from today, which only delays warnings. The issue is written even if a label change fails, so a warning is never forgotten.
+What the job must remember between runs is kept in a hidden `<!-- pr-status-state {…} -->` comment at the end of the status issue: for each PR, the first day it saw a merge conflict or a failing check, and when it last warned it. A blocker that clears is forgotten, so its clock starts again if it comes back. If the block is missing or malformed, the job reads it as empty: every conflict and failure then counts from today, which only delays warnings. On a PR that already carries a stale label a bot added since the author last acted, it counts from 28 days before the label instead, so losing the state never takes a label off. The issue is written even if a label change fails, so a warning is never forgotten.
 
 ## Security model
 

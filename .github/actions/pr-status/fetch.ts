@@ -8,6 +8,12 @@ import type { PrFacts } from './types.ts';
 // Small pages: check runs make each PR heavy, and larger pages time out.
 const PAGE_SIZE = 20;
 const CONTEXTS_PAGE = 100;
+// The author's pushes are read from the latest commits, not only the head:
+// someone else may have pushed on top (a merge from main, a fixup).
+const RECENT_COMMITS = 20;
+// The workflow events a push starts. Others (a label's pull_request_target, a
+// comment) can start a check suite on a commit long after it was pushed.
+const PUSH_EVENTS = new Set(['push', 'pull_request']);
 
 const CONTEXT_FIELDS = `
   __typename
@@ -29,6 +35,11 @@ query($owner: String!, $repo: String!, $cursor: String) {
           author { user { login } }
           checkSuites(first: 50) { nodes { createdAt conclusion app { slug } } }
           statusCheckRollup { contexts(first: ${CONTEXTS_PAGE}) { pageInfo { hasNextPage endCursor } nodes { ${CONTEXT_FIELDS} } } }
+        } } }
+        recentCommits: commits(last: ${RECENT_COMMITS}) { nodes { commit {
+          committedDate authoredDate
+          author { user { login } }
+          checkSuites(first: 10) { nodes { createdAt workflowRun { event } } }
         } } }
         comments(last: 50) { nodes { createdAt author { login } } }
         reviews(last: 50) { nodes { submittedAt state author { login } } }
@@ -90,6 +101,13 @@ export interface RawPr {
     checkSuites?: { nodes: Array<{ createdAt: string; conclusion: string | null; app: { slug: string } | null }> };
     statusCheckRollup: { contexts: Contexts } | null;
   } }> };
+  // The latest commits, oldest first; the last is the head.
+  recentCommits?: { nodes: Array<{ commit: {
+    committedDate: string;
+    authoredDate?: string;
+    author?: { user: { login: string } | null } | null;
+    checkSuites?: { nodes: Array<{ createdAt: string; workflowRun?: { event: string } | null }> };
+  } }> };
   comments: { nodes: Array<{ createdAt: string; author: Login | null }> };
   reviews: { nodes: Array<{ submittedAt: string | null; state: string; author: Login | null }> };
   latestOpinionatedReviews?: { nodes: Array<{ submittedAt: string | null; state: string; author: Login | null }> };
@@ -149,19 +167,28 @@ export function toPrFacts(raw: RawPr): PrFacts {
       .filter((e) => e.__typename === 'HeadRefForcePushedEvent' && isAuthor(e.actor) && e.createdAt)
       .map((e) => new Date(e.createdAt!)),
   ];
-  // The head commit counts when the author wrote it (or GitHub can't tell
-  // who did), not when a maintainer pushed to the branch. Its time is when
-  // it reached GitHub: the commit date can be old (a rebase, an amended
-  // commit), and GitHub starts the commit's check suites on push.
-  if (commit && (commit.author?.user == null || isAuthor(commit.author.user))) {
-    // Without check suites, the commit date, but never after the PR's last
-    // update: a wrong clock must not date it in the future, where it would
-    // count as "now" every day.
-    const pushed = suites.length > 0
-      ? Math.min(...suites.map((s) => Date.parse(s.createdAt)))
-      : Math.min(Date.parse(commit.committedDate), Date.parse(raw.updatedAt));
-    authorDates.push(new Date(pushed));
-  }
+  // The author's commits count, dated by when they reached GitHub: the
+  // commit date can be old (a rebase, an amended commit), and GitHub starts
+  // a commit's check suites when it is pushed as the head. Commits by others
+  // do not count, but neither do they hide the author's own pushes before
+  // them. The head also counts when GitHub can't tell who wrote it.
+  const recent = raw.recentCommits?.nodes.map((n) => n.commit) ?? (commit ? [commit] : []);
+  recent.forEach((c, i) => {
+    const head = i === recent.length - 1;
+    if (!(isAuthor(c.author?.user) || (head && c.author?.user == null))) return;
+    // GitHub deletes old check suites, so the oldest one left may be from
+    // something other than the push. Suites from other apps have no run.
+    const pushed = (c.checkSuites?.nodes ?? [])
+      .filter((cs) => !('workflowRun' in cs) || !cs.workflowRun || PUSH_EVENTS.has(cs.workflowRun.event))
+      .map((cs) => Date.parse(cs.createdAt));
+    // Without such a suite (pushed together with a later commit, or no CI),
+    // the commit's own date, but never after the PR's last update: a wrong
+    // clock must not date it in the future, where it would count as "now"
+    // every day. Below the head, the authored date: a rebase by someone else
+    // gives the author's commits a new commit date.
+    const written = Date.parse(!head && 'authoredDate' in c && c.authoredDate ? c.authoredDate : c.committedDate);
+    authorDates.push(new Date(pushed.length > 0 ? Math.min(...pushed) : Math.min(written, Date.parse(raw.updatedAt))));
+  });
 
   const changesRequested = (raw.latestOpinionatedReviews?.nodes ?? [])
     .filter((r) => r.state === 'CHANGES_REQUESTED' && r.author !== null && !isAuthor(r.author) && r.submittedAt)

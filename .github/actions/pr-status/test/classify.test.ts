@@ -157,6 +157,20 @@ test('a conflict or failing check counts from the first day the job saw it, and 
   assert.equal(assess(pr({ lastAuthorActivity: daysAgo(5), mergeable: 'CONFLICTING' }), ctx(seen(1, { conflict: iso(20) }))).waitingDays, 5);
 });
 
+test('with its memory lost, a PR a bot labelled counts its conflict from 28 days before the label, and keeps the label', () => {
+  const labelled = (over: Partial<PrFacts> = {}) =>
+    pr({ lastAuthorActivity: daysAgo(200), mergeable: 'CONFLICTING', labels: [STALE_LABEL], labelEvents: [{ label: STALE_LABEL, at: daysAgo(5), byBot: true }], ...over });
+  const a = assess(labelled(), ctx());
+  assert.equal(a.waitingDays, 5 + STALE_AFTER_DAYS);
+  assert.equal(a.section, 'inactive');
+  assert.equal(labelChange(a), null);
+  // and remembers that date, so the next run agrees
+  assert.deepEqual(nextState(emptyState(), [a], NOW).seen, { 1: { conflict: iso(5 + STALE_AFTER_DAYS).slice(0, 10) } });
+  // not from a label the PR no longer carries, nor one from before the author last acted
+  assert.equal(assess(labelled({ labels: [] }), ctx()).waitingDays, 0);
+  assert.equal(assess(labelled({ lastAuthorActivity: daysAgo(3) }), ctx()).waitingDays, 0);
+});
+
 test('with several blockers the clock runs from the earliest', () => {
   const a = assess(pr({ isDraft: true, lastAuthorActivity: daysAgo(50), mergeable: 'CONFLICTING' }), ctx(seen(1, { conflict: iso(3) })));
   assert.equal(a.waitingDays, 50);

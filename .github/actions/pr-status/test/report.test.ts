@@ -214,6 +214,13 @@ test('a state too big for the issue drops the first sightings but keeps the warn
   assert.deepEqual(parseState(body, NOW), { v: 1, seen: {}, warned: { 5: '2026-12-02T00:00:00.000Z' } });
 });
 
+test('a report still too big with no first sightings left is rendered once, not retried forever', () => {
+  const warned = Object.fromEntries(Array.from({ length: 4000 }, (_, i) => [10000 + i, '2026-12-02T00:00:00.000Z']));
+  const body = renderReport([a('ready')], 'o/r', NOW, { state: { v: 1, seen: { 5: { conflict: '2026-12-01' } }, warned } });
+  assert.ok(body.length > MAX_BODY);
+  assert.deepEqual(parseState(body, NOW).seen, {});
+});
+
 test('a huge report is cut to fit GitHub, collapsed tables first, keeps its state, and says how many rows were left out', () => {
   const t = 'x'.repeat(80);
   const many = [

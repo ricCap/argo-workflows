@@ -175,7 +175,8 @@ export function staleWarning(a: Assessment): string {
 
 // The job's memory, hidden in the status issue's body. Anything that is not
 // a well-formed state (no block, an edited one) reads as empty: the job then
-// counts every blocker from today, which only ever delays a warning.
+// counts every blocker from today (or, on a PR a bot labelled, from the date
+// the label implies), which only ever delays a warning.
 const DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d{3})?Z)?$/;
 
 export function parseState(body: string | null | undefined, now = new Date()): State {
@@ -378,8 +379,9 @@ export function renderReport(assessments: Assessment[], repo: string, now: Date,
   }
   // Still too big: the state alone is. Keep the warnings, which stop a PR
   // being warned twice, and forget the first sightings, which only delays
-  // warnings (they count from today again).
-  if (opts.state) {
+  // warnings (they count from today again, or from the date a bot's stale
+  // label implies). Once there are none left to forget, render as is.
+  if (opts.state && Object.keys(opts.state.seen).length > 0) {
     return renderReport(assessments, repo, now, { ...opts, state: { ...opts.state, seen: {} } });
   }
   return render(TRIM_STEPS[TRIM_STEPS.length - 1]);

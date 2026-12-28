@@ -124,6 +124,36 @@ test("a head commit someone else wrote is not the author's activity; an unknown 
   assert.equal(toPrFacts(raw(withCommit({ author: { user: null } }))).lastAuthorActivity.toISOString(), '2026-03-01T00:00:00.000Z');
 });
 
+test("the author's push still counts after someone else commits on top", () => {
+  const commit = (login: string, committedDate: string, suites: string[], authoredDate?: string) =>
+    ({ commit: { committedDate, authoredDate, author: { user: { login } }, checkSuites: { nodes: suites.map((createdAt) => ({ createdAt })) } } });
+  const activity = (nodes: NonNullable<RawPr['recentCommits']>['nodes']) =>
+    toPrFacts(raw({ ...withCommit({ author: { user: { login: 'maintainer' } } }), recentCommits: { nodes } })).lastAuthorActivity.toISOString();
+  // the author pushed on 1 October; a maintainer merged main on 1 November
+  assert.equal(activity([commit('alice', '2026-09-30T00:00:00Z', ['2026-10-01T00:00:00Z']), commit('maintainer', '2026-11-01T00:00:00Z', ['2026-11-01T00:00:00Z'])]), '2026-10-01T00:00:00.000Z');
+  // rebased by a maintainer: the author's commits keep their authored date
+  assert.equal(activity([commit('alice', '2026-11-01T00:00:00Z', [], '2026-04-01T00:00:00Z'), commit('maintainer', '2026-11-01T00:00:00Z', ['2026-11-01T00:00:00Z'])]), '2026-04-01T00:00:00.000Z');
+  // an unknown committer counts only at the head
+  assert.equal(toPrFacts(raw({ ...withCommit({}), recentCommits: { nodes: [{ commit: { committedDate: '2026-10-01T00:00:00Z', author: { user: null } } }, commit('maintainer', '2026-11-01T00:00:00Z', [])] } })).lastAuthorActivity.toISOString(), '2026-01-01T00:00:00.000Z');
+});
+
+test('a check suite something other than a push started does not date the push', () => {
+  const f = (...suites: Array<[string, string | null]>) =>
+    toPrFacts(raw({
+      comments: { nodes: [] },
+      reviews: { nodes: [] },
+      recentCommits: { nodes: [{ commit: {
+        committedDate: '2026-03-13T00:00:00Z',
+        author: { user: { login: 'alice' } },
+        checkSuites: { nodes: suites.map(([createdAt, event]) => ({ createdAt, workflowRun: event ? { event } : null })) },
+      } }] },
+    })).lastAuthorActivity.toISOString().slice(0, 10);
+  // The push's own suites are gone; a label started this one months later.
+  assert.equal(f(['2026-08-14T00:00:00Z', 'pull_request_target']), '2026-03-13');
+  assert.equal(f(['2026-08-14T00:00:00Z', 'pull_request_target'], ['2026-04-02T00:00:00Z', 'pull_request']), '2026-04-02');
+  assert.equal(f(['2026-04-03T00:00:00Z', null]), '2026-04-03', 'another app');
+});
+
 test("an author's force-push is activity, someone else's is not", () => {
   const push = (login: string) =>
     toPrFacts(raw({ ...withCommit({ author: { user: { login: 'bot' } } }), timelineItems: { nodes: [{ __typename: 'HeadRefForcePushedEvent', createdAt: '2026-10-01T00:00:00Z', actor: { login } }] } }));
