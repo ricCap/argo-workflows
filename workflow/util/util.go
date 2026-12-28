@@ -1383,6 +1383,9 @@ type resetPlan struct {
 // obtain singular path to each $node
 // reset all "reset points" to $node
 //
+// What was Omitted or Skipped directly after a nested template being reset is
+// deleted with everything below it, so the controller evaluates it again.
+//
 // Nodes matched by nodeFieldSelector are restarted even if they succeeded when
 // restartSuccessful is set. When parametersOverridden is set, the expanded
 // children of every TaskGroup and StepGroup being reset are deleted too, so
@@ -1489,6 +1492,25 @@ func planReset(wf *wfv1.Workflow, restartSuccessful bool, nodeFieldSelector stri
 			toReset[n.n.ID] = true
 			if _, err := resetBoundaries(n, func(id string) { toReset[id] = true }); err != nil {
 				return resetPlan{}, err
+			}
+		}
+	}
+
+	// What follows a DAG or Steps template with a retryStrategy hangs off the
+	// last attempt's own node, see getOutboundNodes in the controller, so it is
+	// not below the failed pod whose subtree is deleted above. If it did not
+	// run, that was decided from the result being discarded: delete it for the
+	// controller to decide again. The attempt's own steps and tasks, which have
+	// it as their boundary, are not affected.
+	for nodeID := range toReset {
+		node := wf.Status.Nodes[nodeID]
+		if node.Type != wfv1.NodeTypeDAG && node.Type != wfv1.NodeTypeSteps {
+			continue
+		}
+		for _, childID := range node.Children {
+			child := wf.Status.Nodes[childID]
+			if child.BoundaryID != nodeID && (child.Phase == wfv1.NodeOmitted || child.Phase == wfv1.NodeSkipped) {
+				markSubtree(wf.Status.Nodes, childID, toDelete)
 			}
 		}
 	}

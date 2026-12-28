@@ -128,6 +128,10 @@ The workflow message is then that error.
 - A failed DAG task whose dependent tasks were all `Omitted`, for example because its `when` clause or `withParam` could not be evaluated.
 - A failed step group that is followed by an `Omitted` empty step group.
 
+When a nested DAG or Steps template with a `retryStrategy` has used up its attempts, `argo retry` also removes the `Omitted` and `Skipped` steps and tasks directly after it, and everything after those.
+The controller then evaluates them again, so they can run once the nested template succeeds.
+`argo resubmit --memoized` does the same.
+
 When a hook error stops a template, steps and tasks that had not started have no node, so `argo retry` runs them.
 `argo retry` also creates the items of an expanded step or task that the hook error stopped.
 See [Lifecycle-Hook](lifecyclehook.md) for what a hook error does.

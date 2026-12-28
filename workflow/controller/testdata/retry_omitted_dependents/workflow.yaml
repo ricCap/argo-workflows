@@ -1,0 +1,41 @@
+# The test sets the entrypoint to one of the outer-* templates, and adds a copy of
+# one of the nested-* templates as "nested", the template that the build steps call.
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  name: retry-omitted
+  namespace: default
+spec:
+  templates:
+  - name: outer-steps
+    steps:
+    - - {name: build, template: nested}
+    - - {name: deploy, template: run}
+    - - {name: notify, template: run}
+  - name: outer-steps-items
+    steps:
+    - - {name: build, template: nested, withItems: [a, b]}
+    - - {name: deploy, template: run}
+    - - {name: notify, template: run}
+  - name: outer-dag
+    dag:
+      tasks:
+      - {name: build, template: nested}
+      - {name: deploy, template: run, depends: build}
+      - {name: notify, template: run, depends: deploy}
+      # Skipped, not Omitted, when build fails.
+      - {name: report, template: run, depends: build.Succeeded || build.Failed, when: "{{tasks.build.status}} == Succeeded"}
+      # Runs below an Omitted node when build fails.
+      - {name: cleanup, template: run, depends: deploy.Succeeded || deploy.Omitted}
+  - name: nested-steps
+    retryStrategy: {limit: 1}
+    steps:
+    - - {name: compile, template: run}
+  - name: nested-dag
+    retryStrategy: {limit: 1}
+    dag:
+      tasks:
+      - {name: compile, template: run}
+  - name: run
+    container:
+      image: busybox

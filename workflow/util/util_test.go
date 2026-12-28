@@ -1129,7 +1129,7 @@ func TestFormulateRetryWorkflow(t *testing.T) {
 							ValueFrom: &wfv1.ValueFrom{Supplied: &wfv1.SuppliedValueFrom{}},
 						}}}},
 					"child":   {ID: "child", Phase: wfv1.NodeSkipped, Type: wfv1.NodeTypeSkipped, BoundaryID: "suspended"},
-					"skipped": {ID: "skipped", Phase: wfv1.NodeSkipped, Type: wfv1.NodeTypeSkipped, BoundaryID: "entrypoint"},
+					"skipped": {ID: "skipped", Phase: wfv1.NodeSkipped, Type: wfv1.NodeTypeSkipped, BoundaryID: "wf-with-skipped-and-suspended-nodes"},
 				}},
 		}
 		_, err := wfClient.Create(ctx, wf, metav1.CreateOptions{})
