@@ -13,13 +13,16 @@ const CONTEXTS_PAGE = 100;
 const RECENT_COMMITS = 20;
 // The workflow events a push starts. Others (a label's pull_request_target, a
 // comment) can start a check suite on a commit long after it was pushed.
+// pull_request also covers editing or reopening a PR, which runs the title and
+// feature checks again: once GitHub has deleted the push's own suites, such a
+// suite dates the push too late, which only delays a warning.
 const PUSH_EVENTS = new Set(['push', 'pull_request']);
 
 const CONTEXT_FIELDS = `
   __typename
-  ... on CheckRun { name status conclusion url startedAt completedAt checkSuite { app { slug } } }`;
+  ... on CheckRun { name status conclusion completedAt checkSuite { app { slug } } }`;
 
-export const OPEN_PRS_QUERY = `
+const OPEN_PRS_QUERY = `
 query($owner: String!, $repo: String!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequests(states: OPEN, first: ${PAGE_SIZE}, after: $cursor) {
@@ -31,9 +34,7 @@ query($owner: String!, $repo: String!, $cursor: String) {
         labels(first: 50) { nodes { name } }
         closingIssuesReferences(first: 10) { nodes { number } }
         commits(last: 1) { nodes { commit {
-          committedDate
-          author { user { login } }
-          checkSuites(first: 50) { nodes { createdAt conclusion app { slug } } }
+          checkSuites(first: 50) { nodes { conclusion app { slug } } }
           statusCheckRollup { contexts(first: ${CONTEXTS_PAGE}) { pageInfo { hasNextPage endCursor } nodes { ${CONTEXT_FIELDS} } } }
         } } }
         recentCommits: commits(last: ${RECENT_COMMITS}) { nodes { commit {
@@ -42,7 +43,7 @@ query($owner: String!, $repo: String!, $cursor: String) {
           checkSuites(first: 10) { nodes { createdAt workflowRun { event } } }
         } } }
         comments(last: 50) { nodes { createdAt author { login } } }
-        reviews(last: 50) { nodes { submittedAt state author { login } } }
+        reviews(last: 50) { nodes { submittedAt author { login } } }
         latestOpinionatedReviews(first: 50) { nodes { submittedAt state author { login } } }
         timelineItems(itemTypes: [LABELED_EVENT, REOPENED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, CONVERT_TO_DRAFT_EVENT], last: 100) { nodes {
           __typename
@@ -57,7 +58,7 @@ query($owner: String!, $repo: String!, $cursor: String) {
 }`;
 
 // More check runs for one PR whose head commit has over 100.
-export const MORE_CONTEXTS_QUERY = `
+const MORE_CONTEXTS_QUERY = `
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
@@ -75,8 +76,6 @@ export interface RawContext {
   name?: string;
   status?: string;
   conclusion?: string | null;
-  url?: string;
-  startedAt?: string | null;
   completedAt?: string | null;
   checkSuite?: { app: { slug: string } | null } | null;
 }
@@ -96,21 +95,19 @@ export interface RawPr {
   labels: { nodes: Array<{ name: string }> };
   closingIssuesReferences: { nodes: Array<{ number: number }> };
   commits: { nodes: Array<{ commit: {
-    committedDate: string;
-    author?: { user: { login: string } | null } | null;
-    checkSuites?: { nodes: Array<{ createdAt: string; conclusion: string | null; app: { slug: string } | null }> };
+    checkSuites: { nodes: Array<{ conclusion: string | null; app: { slug: string } | null }> };
     statusCheckRollup: { contexts: Contexts } | null;
   } }> };
   // The latest commits, oldest first; the last is the head.
-  recentCommits?: { nodes: Array<{ commit: {
+  recentCommits: { nodes: Array<{ commit: {
     committedDate: string;
-    authoredDate?: string;
-    author?: { user: { login: string } | null } | null;
-    checkSuites?: { nodes: Array<{ createdAt: string; workflowRun?: { event: string } | null }> };
+    authoredDate: string;
+    author: { user: { login: string } | null } | null;
+    checkSuites: { nodes: Array<{ createdAt: string; workflowRun: { event: string } | null }> };
   } }> };
   comments: { nodes: Array<{ createdAt: string; author: Login | null }> };
-  reviews: { nodes: Array<{ submittedAt: string | null; state: string; author: Login | null }> };
-  latestOpinionatedReviews?: { nodes: Array<{ submittedAt: string | null; state: string; author: Login | null }> };
+  reviews: { nodes: Array<{ submittedAt: string | null; author: Login | null }> };
+  latestOpinionatedReviews: { nodes: Array<{ submittedAt: string | null; state: string; author: Login | null }> };
   timelineItems: { nodes: Array<{
     __typename?: string;
     createdAt?: string;
@@ -132,8 +129,9 @@ export function newestRuns(contexts: RawContext[]): CheckRun[] {
     if (c.__typename !== 'CheckRun' || c.name === undefined) continue;
     const app = c.checkSuite?.app?.slug ?? '';
     const key = `${c.name}\u0000${app}`;
-    // A run still in progress has no completedAt: it is the newest.
-    const at = c.completedAt ? Date.parse(c.completedAt) : c.startedAt ? Date.parse(c.startedAt) : Infinity;
+    // A run still in progress has no completedAt: it is the newest, even if
+    // an earlier run ended after this one started.
+    const at = c.completedAt ? Date.parse(c.completedAt) : Infinity;
     const prev = newest.get(key);
     if (prev !== undefined && prev.at >= at) continue;
     newest.set(key, {
@@ -142,7 +140,7 @@ export function newestRuns(contexts: RawContext[]): CheckRun[] {
         name: c.name,
         status: (c.status ?? '').toLowerCase(),
         conclusion: c.conclusion ? c.conclusion.toLowerCase() : null,
-        html_url: c.url ?? '',
+        html_url: '', // not used here
         app: c.checkSuite?.app ? { slug: c.checkSuite.app.slug } : null,
       },
     });
@@ -156,11 +154,9 @@ export function toPrFacts(raw: RawPr): PrFacts {
   const login = author.login.toLowerCase();
   const isAuthor = (a: { login?: string } | null | undefined) => !!a?.login && a.login.toLowerCase() === login;
   const commit = raw.commits.nodes[0]?.commit;
-  const suites = commit?.checkSuites?.nodes ?? [];
 
-  const createdAt = new Date(raw.createdAt);
   const authorDates = [
-    createdAt,
+    new Date(raw.createdAt),
     ...raw.comments.nodes.filter((c) => isAuthor(c.author)).map((c) => new Date(c.createdAt)),
     ...raw.reviews.nodes.filter((r) => isAuthor(r.author) && r.submittedAt).map((r) => new Date(r.submittedAt!)),
     ...raw.timelineItems.nodes
@@ -172,25 +168,25 @@ export function toPrFacts(raw: RawPr): PrFacts {
   // a commit's check suites when it is pushed as the head. Commits by others
   // do not count, but neither do they hide the author's own pushes before
   // them. The head also counts when GitHub can't tell who wrote it.
-  const recent = raw.recentCommits?.nodes.map((n) => n.commit) ?? (commit ? [commit] : []);
+  const recent = raw.recentCommits.nodes.map((n) => n.commit);
   recent.forEach((c, i) => {
     const head = i === recent.length - 1;
     if (!(isAuthor(c.author?.user) || (head && c.author?.user == null))) return;
     // GitHub deletes old check suites, so the oldest one left may be from
     // something other than the push. Suites from other apps have no run.
-    const pushed = (c.checkSuites?.nodes ?? [])
-      .filter((cs) => !('workflowRun' in cs) || !cs.workflowRun || PUSH_EVENTS.has(cs.workflowRun.event))
+    const pushed = c.checkSuites.nodes
+      .filter((cs) => !cs.workflowRun || PUSH_EVENTS.has(cs.workflowRun.event))
       .map((cs) => Date.parse(cs.createdAt));
     // Without such a suite (pushed together with a later commit, or no CI),
     // the commit's own date, but never after the PR's last update: a wrong
     // clock must not date it in the future, where it would count as "now"
     // every day. Below the head, the authored date: a rebase by someone else
     // gives the author's commits a new commit date.
-    const written = Date.parse(!head && 'authoredDate' in c && c.authoredDate ? c.authoredDate : c.committedDate);
+    const written = Date.parse(head ? c.committedDate : c.authoredDate);
     authorDates.push(new Date(pushed.length > 0 ? Math.min(...pushed) : Math.min(written, Date.parse(raw.updatedAt))));
   });
 
-  const changesRequested = (raw.latestOpinionatedReviews?.nodes ?? [])
+  const changesRequested = raw.latestOpinionatedReviews.nodes
     .filter((r) => r.state === 'CHANGES_REQUESTED' && r.author !== null && !isAuthor(r.author) && r.submittedAt)
     .map((r) => ({ by: r.author!.login.toLowerCase(), at: new Date(r.submittedAt!) }));
 
@@ -211,8 +207,7 @@ export function toPrFacts(raw: RawPr): PrFacts {
     labels: raw.labels.nodes.map((l) => l.name),
     linkedIssues: raw.closingIssuesReferences.nodes.map((i) => i.number),
     checkRuns: newestRuns(commit?.statusCheckRollup?.contexts.nodes ?? []),
-    ciAwaitingApproval: suites.some((s) => s.app?.slug === 'github-actions' && s.conclusion === 'ACTION_REQUIRED'),
-    createdAt,
+    ciAwaitingApproval: (commit?.checkSuites.nodes ?? []).some((s) => s.app?.slug === 'github-actions' && s.conclusion === 'ACTION_REQUIRED'),
     updatedAt: new Date(raw.updatedAt),
     lastAuthorActivity: latest(authorDates),
     changesRequested,

@@ -9,19 +9,18 @@ import {
   STALE_LABEL,
   assess,
   emptyState,
-  idleDays,
   labelChange,
   needsWarning,
   nextState,
   plan,
 } from '../classify.ts';
 import type { Context } from '../classify.ts';
+import { NOT_READY_LABEL } from '../../../pr-readiness/comment.ts';
 import type { Config, CheckRun } from '../../../pr-readiness/types.ts';
 import type { PrFacts, State } from '../types.ts';
+import { NOW, daysAgo, prFacts } from './fixtures.ts';
 
 const checks = createRequire(import.meta.url)('../../../pr-readiness/checks.config.json') as Config;
-const NOW = new Date('2026-12-13T00:00:00Z');
-const daysAgo = (n: number) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000);
 const iso = (n: number) => daysAgo(n).toISOString();
 
 function ctx(state: State = emptyState()): Context {
@@ -41,32 +40,7 @@ function run(name: string, conclusion: string | null, status = 'completed', app 
 }
 const GREEN = [run('Lint', 'success'), run('Codegen', 'success'), run('DCO', 'success', 'completed', 'dco')];
 
-function pr(over: Partial<PrFacts> = {}): PrFacts {
-  return {
-    number: 1,
-    title: 'fix: something',
-    author: { login: 'contributor', type: 'User' },
-    authorAssociation: 'CONTRIBUTOR',
-    isDraft: false,
-    baseRef: 'main',
-    mergeable: 'MERGEABLE',
-    reviewDecision: 'REVIEW_REQUIRED',
-    assigneeCount: 0,
-    labels: [],
-    linkedIssues: [42],
-    checkRuns: GREEN,
-    ciAwaitingApproval: false,
-    createdAt: daysAgo(100),
-    updatedAt: daysAgo(40),
-    lastAuthorActivity: daysAgo(40),
-    changesRequested: [],
-    reviewers: [],
-    labelEvents: [],
-    lastReopened: null,
-    lastConvertedToDraft: null,
-    ...over,
-  };
-}
+const pr = (over: Partial<PrFacts> = {}) => prFacts({ checkRuns: GREEN, ...over });
 // A PR its author left 40 days ago, as a draft: waiting 40 days.
 const quietDraft = (over: Partial<PrFacts> = {}) => pr({ isDraft: true, ...over });
 
@@ -94,7 +68,7 @@ test('a PR with no check runs at all (GitHub drops old ones) counts as green', (
 });
 
 test('unit and E2E test failures never block: a note only', () => {
-  for (const name of ['Unit Tests', 'Windows Unit Tests', 'E2E Tests (test-api, mysql, true)']) {
+  for (const name of ['Unit Tests', 'Windows Unit Tests', 'E2E Tests (test-api, mysql, true)', 'E2E UI Tests']) {
     const a = assess(pr({ checkRuns: [...GREEN, run(name, 'failure')], lastAuthorActivity: daysAgo(400) }), ctx());
     assert.equal(a.section, 'awaiting-review', name);
     assert.equal(a.testsFailing, true, name);
@@ -184,7 +158,6 @@ test('dates in the future count as now', () => {
   const a = assess(pr({ isDraft: true, lastAuthorActivity: new Date('2099-01-01T00:00:00Z') }), ctx());
   assert.equal(a.idleDays, 0);
   assert.equal(a.waitingDays, 0);
-  assert.equal(idleDays(pr({ lastAuthorActivity: new Date('2099-01-01T00:00:00Z') }), NOW), 0);
 });
 
 test('under 14 days waiting the PR is left with its author and loses a bot label', () => {
@@ -194,6 +167,50 @@ test('under 14 days waiting the PR is left with its author and loses a bot label
   assert.equal(assess(quietDraft({ lastAuthorActivity: daysAgo(INACTIVE_AFTER_DAYS) }), ctx()).section, 'inactive');
   // the 14 days apply before the exemptions and the missing-issue rule too
   assert.equal(assess(quietDraft({ linkedIssues: [], lastAuthorActivity: daysAgo(1) }), ctx()).section, 'with-author');
+});
+
+test('a remembered blocker GitHub cannot confirm right now keeps the label, whatever else the PR waits on', () => {
+  // A review 5 days ago is the only certain reason, but the conflict or the
+  // failing check seen 30 days ago may still be there.
+  const recent = { changesRequested: [{ by: 'joibel', at: daysAgo(5) }], labels: [STALE_LABEL] };
+  const conflict = { ...recent, mergeable: 'UNKNOWN' };
+  const running = { ...recent, checkRuns: [run('Lint', null, 'in_progress')] };
+  const cases: Array<[Partial<PrFacts>, State]> = [
+    [conflict, seen(1, { conflict: iso(30) })],
+    [running, seen(1, { checks: iso(30) })],
+    [{ ...running, labels: [STALE_LABEL, NOT_READY_LABEL], labelEvents: [{ label: NOT_READY_LABEL, at: daysAgo(30), byBot: true }] }, emptyState()],
+  ];
+  for (const [over, state] of cases) {
+    const a = assess(pr(over), ctx(state));
+    assert.equal(a.section, 'pending');
+    assert.equal(labelChange(a), null);
+    // the same PR once GitHub knows the older reason has gone
+    const settled = assess(pr({ ...over, mergeable: 'MERGEABLE', checkRuns: GREEN, labels: [STALE_LABEL] }), ctx(state));
+    assert.equal(settled.section, 'with-author');
+    assert.equal(labelChange(settled), 'remove');
+  }
+  // nothing remembered, or the author acted since: nothing to wait for
+  assert.equal(assess(pr(conflict), ctx()).section, 'with-author');
+  assert.equal(assess(pr({ ...conflict, lastAuthorActivity: daysAgo(6) }), ctx(seen(1, { conflict: iso(30) }))).section, 'with-author');
+});
+
+test("the readiness bot's label counts as waiting, from when it was added", () => {
+  const notReady = (over: Partial<PrFacts> = {}, at = 30) =>
+    assess(pr({ labels: [NOT_READY_LABEL], labelEvents: [{ label: NOT_READY_LABEL, at: daysAgo(90), byBot: true }, { label: NOT_READY_LABEL, at: daysAgo(at), byBot: true }], ...over }), ctx());
+  const a = notReady();
+  assert.equal(a.section, 'inactive');
+  assert.deepEqual(a.blockers.map((b) => b.kind), ['readiness']);
+  assert.equal(a.waitingDays, 30, 'the latest time it was added');
+  assert.equal(notReady({ labels: [] }).section, 'awaiting-review', 'the label has gone');
+  assert.equal(notReady({ labelEvents: [] }).waitingDays, 0, 'nothing says when it was added');
+  // a failing covered check is the reason to show; running ones may clear it
+  assert.deepEqual(notReady({ checkRuns: [run('Lint', 'failure')] }).blockers.map((b) => b.kind), ['checks']);
+  assert.equal(notReady({ checkRuns: [run('Lint', null, 'in_progress')] }).section, 'pending');
+});
+
+test('losing the memory never mistakes a label a person added for the job\'s own', () => {
+  const a = assess(pr({ lastAuthorActivity: daysAgo(200), mergeable: 'CONFLICTING', labels: [STALE_LABEL], labelEvents: [{ label: STALE_LABEL, at: daysAgo(5), byBot: false }] }), ctx());
+  assert.equal(a.waitingDays, 0);
 });
 
 // --- exemptions ---
@@ -218,7 +235,7 @@ test('an inactive PR gets the label at 28 days waiting, not before', () => {
   assert.equal(labelChange(assess(quietDraft({ lastAuthorActivity: daysAgo(STALE_AFTER_DAYS) }), ctx())), 'add');
 });
 
-test('an inactive PR keeps a label it already has, even under 28 days (warned under the old rules)', () => {
+test('an inactive PR keeps a label it already has, even under 28 days', () => {
   const a = assess(quietDraft({ lastAuthorActivity: daysAgo(20), labels: [STALE_LABEL], labelEvents: [{ label: STALE_LABEL, at: daysAgo(5), byBot: true }] }), ctx());
   assert.equal(a.section, 'inactive');
   assert.equal(labelChange(a), null);

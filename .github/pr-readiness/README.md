@@ -76,6 +76,7 @@ Setting `DRY_RUN: "true"` in the workflow renders the would-be comment and decis
 - **Workflow renamed?** Keep `on.workflow_run.workflows` in `pr-readiness.yaml` in sync with the `name:` fields of `ci-build.yaml`, `docs.yaml`, `pr.yaml`, `pr-feature.yaml`.
 - **Label renamed?** `NOT_READY_LABEL` in `comment.ts` must match the repo's `problem/bot-not-ready` label exactly — if the label is renamed in repo settings without updating the constant, the add-labels API quietly *recreates* the old name (with a default colour) rather than failing.
 - **Known limitation:** first-time contributors whose workflows need approval get only the contributor table and the description check (from the `opened` run) until a maintainer approves the CI run.
+- **Shared with the PR status job.** [`.github/actions/pr-status`](../actions/pr-status/README.md) reads `checks.config.json` and imports `classifySignals`, `matchesIgnore`, `FAILURE_CONCLUSIONS` and `parseOwners` from `classify.ts` and `NOT_READY_LABEL` from `comment.ts`. A covered check, or the label, also makes a PR count as waiting on its author there.
 
 ## Code & local development
 

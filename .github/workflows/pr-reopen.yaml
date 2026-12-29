@@ -5,8 +5,9 @@ name: Reopen inactive PR
 # reopen a PR they closed themselves, so without this a contributor cannot
 # act on the close message's invitation to reopen.
 #
-# Only PRs that stale.yaml closed (labelled solution/stale) and only their
-# author. Never checks out code; the comment body is compared, not run.
+# Only PRs labelled solution/stale, which stale.yaml adds when it closes one
+# (from the enabling step on, see .github/actions/pr-status/README.md), and
+# only their author. Never checks out code; the comment body is compared, not run.
 
 # DISABLED until the maintainers agree on the rules and label names. To
 # enable, replace `workflow_call` with the commented trigger below.
@@ -51,6 +52,11 @@ jobs:
           # The /reopen comment is the author's activity, so the daily PR
           # status job only marks the PR stale again after 28 more quiet days.
           # A label that is not on the PR answers 404; that is fine.
+          failed=0
           for label in solution/stale problem/stale; do
-            gh api --method DELETE "repos/$REPO/issues/$PR_NUMBER/labels/${label//\//%2F}" --silent || true
+            if ! err=$(gh api --method DELETE "repos/$REPO/issues/$PR_NUMBER/labels/${label//\//%2F}" --silent 2>&1) && [[ "$err" != *"HTTP 404"* ]]; then
+              echo "::error::could not remove $label: $err"
+              failed=1
+            fi
           done
+          exit "$failed"

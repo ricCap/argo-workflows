@@ -27,7 +27,6 @@ export interface PrFacts {
   // GitHub Actions workflows on the head commit are waiting for a
   // maintainer to approve them (first-time contributors).
   ciAwaitingApproval: boolean;
-  createdAt: Date;
   updatedAt: Date;
   // Latest of: PR creation, the author's pushes, comments and reviews.
   lastAuthorActivity: Date;
@@ -39,9 +38,9 @@ export interface PrFacts {
   // The PR's recent "labeled" events, oldest first: who added which label
   // and when. Tells the job's own stale label apart from a maintainer's.
   labelEvents: LabelEvent[];
-  // When the PR was last reopened, if ever: the clock starts again.
   // Last time anyone turned the PR into a draft.
   lastConvertedToDraft: Date | null;
+  // When the PR was last reopened, if ever: the clock starts again.
   lastReopened: Date | null;
 }
 
@@ -55,7 +54,7 @@ export interface LabelEvent {
 
 // Why a PR is waiting on its author, and since when.
 export interface Blocker {
-  kind: 'draft' | 'conflict' | 'changes' | 'checks';
+  kind: 'draft' | 'conflict' | 'changes' | 'checks' | 'readiness';
   text: string;
   since: Date;
 }
@@ -66,7 +65,7 @@ export type Section =
   | 'ready' // approved, green, mergeable
   | 'awaiting-review' // green, unassigned, no approver review yet
   | 'in-review' // green but assigned or reviewed by an approver; not reported
-  | 'pending' // covered checks running or mergeability unknown; not reported, label left as is
+  | 'pending' // covered checks running or mergeability unknown, and that could change the answer; not reported, label left as is
   | 'with-author' // waiting on the author for less than 14 days; not reported
   | 'exempt' // waiting on the author, but labelled keep-open or not targeting main
   | 'needs-maintainer' // waiting on the author, but no linked issue

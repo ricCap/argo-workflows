@@ -49,7 +49,8 @@ jobs:
           files_yaml: |
             common: &common
               - .github/workflows/ci-build.yaml
-              - .github/actions/**
+              - .github/actions/e2e-cluster-up/**
+              - .github/actions/e2e-failure-debug/**
               - Makefile
               - Tiltfile
               - Dockerfile
@@ -122,6 +123,7 @@ jobs:
               - .custom-gcl.yml
               # all GH workflows / actions
               - .github/workflows/**
+              - .github/actions/**
               # docs files below
               - docs/**
               # generated files are covered by codegen

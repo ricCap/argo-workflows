@@ -4,10 +4,10 @@
 
 import type { CheckRun, Config, Decision, GitHubUser, JobStep, Signal, SignalMatch, SignalState, StackablePr } from './types.ts';
 
-const FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required']);
+export const FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required']);
 const NOT_APPLICABLE_CONCLUSIONS = new Set(['skipped', 'cancelled']);
 
-function matchesIgnore(name: string, patterns: string[]): boolean {
+export function matchesIgnore(name: string, patterns: string[]): boolean {
   return patterns.some((p) => (p.endsWith('*') ? name.startsWith(p.slice(0, -1)) : name === p));
 }
 
@@ -105,7 +105,7 @@ export function decide({ signals, templateVerdict, engaged, hasContributorReport
 
 // OWNERS is a small YAML subset: three keys, each a list of logins. By
 // default every section is read; pass `only` to read some of them (the PR
-// status job wants owners and approvers alone).
+// status job reads owners and approvers alone, as well as all three).
 export function parseOwners(yamlText: string, only: ReadonlyArray<string> = ['owners', 'approvers', 'reviewers']): string[] {
   const sections = new Set(only);
   const logins: string[] = [];

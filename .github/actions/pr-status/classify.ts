@@ -3,23 +3,25 @@
 // Pure functions, unit-tested in test/classify.test.ts; the API calls live in
 // fetch.ts and main.ts.
 //
-// The closing itself is stale.yaml's job: it closes a PR 14 days after the
-// stale label went on, unless the PR was updated since. This module only
-// decides who gets the label.
+// The closing itself is stale.yaml's job: once enabled (see README.md), it
+// closes a PR 14 days after the stale label went on, unless the PR was
+// updated since. This module only decides who gets the label.
 
-import { classifySignals } from '../../pr-readiness/classify.ts';
+import { FAILURE_CONCLUSIONS, classifySignals, matchesIgnore } from '../../pr-readiness/classify.ts';
+import { NOT_READY_LABEL } from '../../pr-readiness/comment.ts';
 import type { Config } from '../../pr-readiness/types.ts';
 import type { Assessment, Blocker, LabelEvent, PrFacts, Section, State } from './types.ts';
 
-// The one lifecycle label. This job adds it to PRs, with a warning comment;
-// stale.yaml (days-before-pr-stale: -1) never does, and only closes PRs that
-// carry it. A maintainer may add it by hand to close any PR.
+// The one lifecycle label. This job adds it to PRs, with a warning comment.
+// The enabling step sets days-before-pr-stale: -1 in stale.yaml, so that it
+// never adds the label itself and only closes PRs that carry it. A maintainer
+// may add it by hand to close any PR not labelled keep-open.
 export const STALE_LABEL = 'problem/stale';
 export const KEEP_OPEN_LABEL = 'lifecycle/keep-open';
 
 // The clock runs from when a PR started waiting on its author (see
 // blockedSince). Listed as Inactive after 14 days, warned and labelled at 28,
-// closed by stale.yaml 14 days later, at 42.
+// closed by stale.yaml 14 days later, so at 42 at the earliest.
 export const INACTIVE_AFTER_DAYS = 14;
 export const STALE_AFTER_DAYS = 28;
 export const STALE_DAYS = 14; // stale.yaml: days-before-close
@@ -29,13 +31,12 @@ export const STALE_DAYS = 14; // stale.yaml: days-before-close
 export const MAX_WARNINGS_PER_RUN = 10;
 
 // Check runs that are tests. Flaky, so never blocking: only a note.
-const TEST_CHECKS = ['Unit Tests', 'Windows Unit Tests', 'E2E Tests*'];
+const TEST_CHECKS = ['Unit Tests', 'Windows Unit Tests', 'E2E Tests*', 'E2E UI*'];
 
-const FAILED = new Set(['failure', 'timed_out', 'action_required']);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function isTestCheck(name: string): boolean {
-  return TEST_CHECKS.some((p) => (p.endsWith('*') ? name.startsWith(p.slice(0, -1)) : name === p));
+export function addDays(d: Date, days: number): Date {
+  return new Date(d.getTime() + days * DAY_MS);
 }
 
 // A date in the future (a commit with a wrong clock) counts as now.
@@ -45,14 +46,6 @@ function clamp(d: Date, now: Date): Date {
 
 function daysBetween(from: Date, now: Date): number {
   return Math.floor((now.getTime() - clamp(from, now).getTime()) / DAY_MS);
-}
-
-export function idleDays(pr: PrFacts, now: Date): number {
-  return daysBetween(pr.lastAuthorActivity, now);
-}
-
-export function isBot(pr: PrFacts): boolean {
-  return pr.author.type === 'Bot' || /\[bot\]$/i.test(pr.author.login) || pr.author.login === 'renovate';
 }
 
 export interface Context {
@@ -74,7 +67,7 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
   const { now } = ctx;
   const base = {
     pr,
-    idleDays: idleDays(pr, now),
+    idleDays: daysBetween(pr.lastAuthorActivity, now),
     blockers: [] as Blocker[],
     blockedSince: null,
     waitingDays: 0,
@@ -82,7 +75,7 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
     testsFailing: false,
     checksPending: false,
   };
-  if (isBot(pr)) {
+  if (pr.author.type === 'Bot') {
     return { ...base, section: 'bot' };
   }
 
@@ -90,7 +83,7 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
   const coveredFailing = signals.filter((s) => s.state === 'failure').map((s) => s.title);
   const coveredPending = signals.some((s) => s.state === 'pending');
   const testsFailing = pr.checkRuns.some(
-    (r) => isTestCheck(r.name) && r.status === 'completed' && r.conclusion !== null && FAILED.has(r.conclusion)
+    (r) => matchesIgnore(r.name, TEST_CHECKS) && r.status === 'completed' && r.conclusion !== null && FAILURE_CONCLUSIONS.has(r.conclusion)
   );
   const lastAuthor = clamp(pr.lastAuthorActivity, now);
   // Changes requested only count when a maintainer asked and the author has
@@ -102,7 +95,7 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
   const bound = Math.max(lastAuthor.getTime(), pr.lastReopened ? clamp(pr.lastReopened, now).getTime() : 0);
   const label = pr.labels.includes(STALE_LABEL) ? lastStaleLabel(pr) : null;
   const labelledWaiting = label !== null && label.byBot && clamp(label.at, now).getTime() >= bound
-    ? new Date(clamp(label.at, now).getTime() - STALE_AFTER_DAYS * DAY_MS)
+    ? addDays(clamp(label.at, now), -STALE_AFTER_DAYS)
     : null;
   // GitHub does not record when a conflict or a failure appeared: the first
   // day this job saw it stands in. A first sighting is today, unless the job
@@ -123,6 +116,16 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
     blockers.push({ kind: 'changes', text: 'changes requested', since: clamp(at, now) });
   }
   if (coveredFailing.length > 0) blockers.push({ kind: 'checks', text: `failing: ${coveredFailing.join(', ')}`, since: firstSeen(seen.checks) });
+  // The readiness bot's verdict covers what this job can't see: an incomplete
+  // PR description, or a failure whose check runs GitHub has since dropped.
+  // While covered checks fail they are the reason to show, and while they run
+  // the bot has yet to decide again.
+  const notReadySince = pr.labels.includes(NOT_READY_LABEL)
+    ? clamp(pr.labelEvents.findLast((e) => e.label === NOT_READY_LABEL)?.at ?? now, now)
+    : null;
+  if (notReadySince !== null && coveredFailing.length === 0 && !coveredPending) {
+    blockers.push({ kind: 'readiness', text: 'not ready (see the PR readiness comment)', since: notReadySince });
+  }
 
   const common = { ...base, blockers, testsFailing, checksPending: coveredPending };
 
@@ -146,11 +149,19 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
   // Waiting on the author since the earliest current blocker, but never
   // before the author's last activity or the last reopen: whatever they did
   // since then restarts the clock.
-  const earliest = Math.min(...blockers.map((b) => b.since.getTime()));
-  const blockedSince = new Date(Math.max(earliest, bound));
+  const waitingFrom = (since: Date) => new Date(Math.max(since.getTime(), bound));
+  const blockedSince = waitingFrom(new Date(Math.min(...blockers.map((b) => b.since.getTime()))));
   const waiting = { ...common, blockedSince, waitingDays: daysBetween(blockedSince, now) };
 
   if (waiting.waitingDays < INACTIVE_AFTER_DAYS) {
+    // An older reason may still stand that GitHub can't confirm right now. If
+    // it would make the PR inactive, decide nothing today, so the label stays.
+    const unconfirmed: Date[] = [];
+    if (pr.mergeable === 'UNKNOWN') unconfirmed.push(firstSeen(seen.conflict));
+    if (coveredPending) unconfirmed.push(firstSeen(seen.checks), notReadySince ?? now);
+    if (unconfirmed.some((d) => daysBetween(waitingFrom(d), now) >= INACTIVE_AFTER_DAYS)) {
+      return { ...waiting, section: 'pending' };
+    }
     return { ...waiting, section: 'with-author' };
   }
   if (pr.labels.includes(KEEP_OPEN_LABEL)) {
@@ -169,8 +180,7 @@ export function assess(pr: PrFacts, ctx: Context): Assessment {
 
 // The latest time the stale label was added, and by whom.
 export function lastStaleLabel(pr: PrFacts): LabelEvent | null {
-  const events = pr.labelEvents.filter((e) => e.label === STALE_LABEL);
-  return events.length > 0 ? events[events.length - 1] : null;
+  return pr.labelEvents.findLast((e) => e.label === STALE_LABEL) ?? null;
 }
 
 // The label change one PR needs, if any. The job touches a PR only when its
@@ -183,8 +193,8 @@ export function labelChange(a: Assessment): 'add' | 'remove' | null {
   const has = a.pr.labels.includes(STALE_LABEL);
   if (a.section === 'inactive') {
     // Once on, the label stays while the PR is still inactive, even if its
-    // clock says under 28 days: it was warned (by this job, or by stale.yaml
-    // under its old rules before this job ran).
+    // clock says under 28 days: it was warned, by this job or by stale.yaml
+    // (which marks PRs itself until the enabling step stops it).
     if (has) return null;
     return a.waitingDays >= STALE_AFTER_DAYS ? 'add' : null;
   }
@@ -218,7 +228,7 @@ export interface Plan {
 
 // Every label change for this run. Warnings are capped, the longest-waiting
 // PRs first; adding the label back without a warning is not.
-export function plan(assessments: Assessment[], state: State, cap = MAX_WARNINGS_PER_RUN): Plan {
+export function plan(assessments: Assessment[], state: State): Plan {
   const out: Plan = { add: [], remove: [], queued: [] };
   const adds = assessments
     .filter((a) => labelChange(a) === 'add')
@@ -226,7 +236,7 @@ export function plan(assessments: Assessment[], state: State, cap = MAX_WARNINGS
   let warnings = 0;
   for (const a of adds) {
     const warn = needsWarning(a, state);
-    if (warn && warnings >= cap) {
+    if (warn && warnings >= MAX_WARNINGS_PER_RUN) {
       out.queued.push(a);
       continue;
     }
@@ -243,13 +253,13 @@ export function emptyState(): State {
 
 // Dates of first sightings are kept to the day: the state lives in the
 // status issue, whose body GitHub caps.
-function day(d: Date): string {
+export function day(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
 // The state to remember after this run. A first sighting is recorded as
-// assess dated it; a blocker that has gone is forgotten, so it starts again if it comes
-// back; while GitHub can't tell (mergeability unknown, checks running) the
+// assess dated it; a blocker that has gone is forgotten, so it starts again if
+// it comes back; while GitHub can't tell (mergeability unknown, checks running) the
 // old date is kept. Closed PRs drop out.
 export function nextState(prev: State, assessments: Assessment[], now: Date, warnedNow: number[] = []): State {
   const next = emptyState();

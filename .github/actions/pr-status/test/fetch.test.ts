@@ -8,11 +8,16 @@ const ctxRun = (name: string, conclusion: string | null, completedAt: string | n
   name,
   status,
   conclusion,
-  url: 'u',
-  startedAt: completedAt ?? '2026-03-02T00:00:00Z',
   completedAt,
   checkSuite: { app: { slug: app } },
 });
+
+type RawCommit = RawPr['recentCommits']['nodes'][0]['commit'];
+const commit = (over: Partial<RawCommit> = {}) => ({
+  commit: { committedDate: '2026-03-01T00:00:00Z', authoredDate: '2026-03-01T00:00:00Z', author: { user: { login: 'alice' } }, checkSuites: { nodes: [] }, ...over },
+});
+// Check suites with the event that started each; null for another app's.
+const suites = (...list: Array<[string, string | null]>) => ({ nodes: list.map(([createdAt, event]) => ({ createdAt, workflowRun: event ? { event } : null })) });
 
 function raw(over: Partial<RawPr> = {}): RawPr {
   return {
@@ -30,11 +35,10 @@ function raw(over: Partial<RawPr> = {}): RawPr {
     labels: { nodes: [{ name: 'area/ui' }] },
     closingIssuesReferences: { nodes: [{ number: 3 }] },
     commits: { nodes: [{ commit: {
-      committedDate: '2026-03-01T00:00:00Z',
-      author: { user: { login: 'alice' } },
       checkSuites: { nodes: [] },
       statusCheckRollup: { contexts: { nodes: [ctxRun('DCO', 'FAILURE', '2026-03-01T01:00:00Z', 'COMPLETED', 'dco'), { __typename: 'StatusContext' }] } },
     } }] },
+    recentCommits: { nodes: [commit()] },
     comments: { nodes: [
       { createdAt: '2026-05-01T00:00:00Z', author: { login: 'alice' } },
       { createdAt: '2026-11-01T00:00:00Z', author: { login: 'maintainer' } },
@@ -47,9 +51,9 @@ function raw(over: Partial<RawPr> = {}): RawPr {
       { __typename: 'ReopenedEvent', createdAt: '2026-08-20T00:00:00Z' },
     ] },
     reviews: { nodes: [
-      { submittedAt: '2026-04-01T00:00:00Z', state: 'CHANGES_REQUESTED', author: { login: 'Maintainer' } },
-      { submittedAt: '2026-04-15T00:00:00Z', state: 'COMMENTED', author: { login: 'ALICE' } },
-      { submittedAt: '2026-02-01T00:00:00Z', state: 'CHANGES_REQUESTED', author: { login: 'other' } },
+      { submittedAt: '2026-04-01T00:00:00Z', author: { login: 'Maintainer' } },
+      { submittedAt: '2026-04-15T00:00:00Z', author: { login: 'ALICE' } },
+      { submittedAt: '2026-02-01T00:00:00Z', author: { login: 'other' } },
     ] },
     latestOpinionatedReviews: { nodes: [
       { submittedAt: '2026-04-01T00:00:00Z', state: 'CHANGES_REQUESTED', author: { login: 'Maintainer' } },
@@ -59,13 +63,13 @@ function raw(over: Partial<RawPr> = {}): RawPr {
   };
 }
 
-const withCommit = (commit: Partial<RawPr['commits']['nodes'][0]['commit']>) => {
-  const base = raw().commits.nodes[0].commit;
-  return { comments: { nodes: [] }, reviews: { nodes: [] }, commits: { nodes: [{ commit: { ...base, ...commit } }] } };
-};
+// The author's only activity is this head commit.
+const headCommit = (over: Partial<RawCommit>) => ({ comments: { nodes: [] }, reviews: { nodes: [] }, recentCommits: { nodes: [commit(over)] } });
+// The checks on the head commit.
+const headChecks = (over: Partial<RawPr['commits']['nodes'][0]['commit']>) => ({ commits: { nodes: [{ commit: { ...raw().commits.nodes[0].commit, ...over } }] } });
 
 test('toPrFacts keeps check runs only, lower-cased, with their app', () => {
-  assert.deepEqual(toPrFacts(raw()).checkRuns, [{ name: 'DCO', status: 'completed', conclusion: 'failure', html_url: 'u', app: { slug: 'dco' } }]);
+  assert.deepEqual(toPrFacts(raw()).checkRuns, [{ name: 'DCO', status: 'completed', conclusion: 'failure', html_url: '', app: { slug: 'dco' } }]);
 });
 
 test('newestRuns keeps only the latest run of each check, and a running one beats a finished one', () => {
@@ -74,6 +78,8 @@ test('newestRuns keeps only the latest run of each check, and a running one beat
     ctxRun('Lint', 'FAILURE', '2026-03-01T00:00:00Z'),
     ctxRun('Codegen', 'FAILURE', '2026-03-01T00:00:00Z'),
     ctxRun('Codegen', null, null, 'IN_PROGRESS'),
+    ctxRun('Docs', null, null, 'IN_PROGRESS'),
+    ctxRun('Docs', 'FAILURE', '2026-03-04T00:00:00Z'), // an earlier run that ended after the re-run started
     ctxRun('Lint', 'FAILURE', '2026-03-02T00:00:00Z', 'COMPLETED', 'other-app'),
   ]);
   assert.deepEqual(
@@ -81,6 +87,7 @@ test('newestRuns keeps only the latest run of each check, and a running one beat
     [
       ['Lint', 'github-actions', 'completed', 'success'],
       ['Codegen', 'github-actions', 'in_progress', null],
+      ['Docs', 'github-actions', 'in_progress', null],
       ['Lint', 'other-app', 'completed', 'failure'],
     ]
   );
@@ -93,24 +100,21 @@ test("toPrFacts takes the author's latest push, comment or review as activity, c
 });
 
 test('toPrFacts falls back to creation when the author never acted', () => {
-  const f = toPrFacts(raw({ comments: { nodes: [] }, reviews: { nodes: [] }, commits: { nodes: [] } }));
+  const f = toPrFacts(raw({ comments: { nodes: [] }, reviews: { nodes: [] }, commits: { nodes: [] }, recentCommits: { nodes: [] } }));
   assert.equal(f.lastAuthorActivity.toISOString(), '2026-01-01T00:00:00.000Z');
   assert.deepEqual(f.checkRuns, []);
 });
 
 test('a head commit counts from when it was pushed, not its commit date', () => {
-  const f = toPrFacts(raw(withCommit({ checkSuites: { nodes: [
-    { createdAt: '2026-09-02T00:00:00Z', conclusion: 'SUCCESS', app: { slug: 'github-actions' } },
-    { createdAt: '2026-09-01T00:00:00Z', conclusion: 'SUCCESS', app: { slug: 'dco' } },
-  ] } })));
+  const f = toPrFacts(raw(headCommit({ checkSuites: suites(['2026-09-02T00:00:00Z', 'pull_request'], ['2026-09-01T00:00:00Z', null]) })));
   assert.equal(f.lastAuthorActivity.toISOString(), '2026-09-01T00:00:00.000Z');
 });
 
 test('a commit dated in the future, with no check suites, counts no later than the PR update', () => {
-  const f = toPrFacts(raw({ ...withCommit({ committedDate: '2030-01-01T00:00:00Z' }), updatedAt: '2026-12-01T00:00:00Z' }));
-  assert.equal(f.lastAuthorActivity.toISOString(), '2026-12-01T00:00:00.000Z');
-  const g = toPrFacts(raw(withCommit({ committedDate: '2030-01-01T00:00:00Z', checkSuites: { nodes: [{ createdAt: '2026-09-01T00:00:00Z', conclusion: null, app: null }] } })));
-  assert.equal(g.lastAuthorActivity.toISOString(), '2026-09-01T00:00:00.000Z');
+  const future = { committedDate: '2030-01-01T00:00:00Z' };
+  assert.equal(toPrFacts(raw(headCommit(future))).lastAuthorActivity.toISOString(), '2026-12-01T00:00:00.000Z');
+  const pushed = headCommit({ ...future, checkSuites: suites(['2026-09-01T00:00:00Z', null]) });
+  assert.equal(toPrFacts(raw(pushed)).lastAuthorActivity.toISOString(), '2026-09-01T00:00:00.000Z');
 });
 
 test('the last conversion to draft is recorded', () => {
@@ -120,43 +124,34 @@ test('the last conversion to draft is recorded', () => {
 });
 
 test("a head commit someone else wrote is not the author's activity; an unknown committer is", () => {
-  assert.equal(toPrFacts(raw(withCommit({ author: { user: { login: 'maintainer' } } }))).lastAuthorActivity.toISOString(), '2026-01-01T00:00:00.000Z');
-  assert.equal(toPrFacts(raw(withCommit({ author: { user: null } }))).lastAuthorActivity.toISOString(), '2026-03-01T00:00:00.000Z');
+  assert.equal(toPrFacts(raw(headCommit({ author: { user: { login: 'maintainer' } } }))).lastAuthorActivity.toISOString(), '2026-01-01T00:00:00.000Z');
+  assert.equal(toPrFacts(raw(headCommit({ author: { user: null } }))).lastAuthorActivity.toISOString(), '2026-03-01T00:00:00.000Z');
 });
 
 test("the author's push still counts after someone else commits on top", () => {
-  const commit = (login: string, committedDate: string, suites: string[], authoredDate?: string) =>
-    ({ commit: { committedDate, authoredDate, author: { user: { login } }, checkSuites: { nodes: suites.map((createdAt) => ({ createdAt })) } } });
-  const activity = (nodes: NonNullable<RawPr['recentCommits']>['nodes']) =>
-    toPrFacts(raw({ ...withCommit({ author: { user: { login: 'maintainer' } } }), recentCommits: { nodes } })).lastAuthorActivity.toISOString();
+  const activity = (...nodes: RawPr['recentCommits']['nodes']) =>
+    toPrFacts(raw({ ...headCommit({}), recentCommits: { nodes } })).lastAuthorActivity.toISOString();
+  const merge = commit({ author: { user: { login: 'maintainer' } }, committedDate: '2026-11-01T00:00:00Z', checkSuites: suites(['2026-11-01T00:00:00Z', 'pull_request']) });
   // the author pushed on 1 October; a maintainer merged main on 1 November
-  assert.equal(activity([commit('alice', '2026-09-30T00:00:00Z', ['2026-10-01T00:00:00Z']), commit('maintainer', '2026-11-01T00:00:00Z', ['2026-11-01T00:00:00Z'])]), '2026-10-01T00:00:00.000Z');
+  assert.equal(activity(commit({ checkSuites: suites(['2026-10-01T00:00:00Z', 'pull_request']) }), merge), '2026-10-01T00:00:00.000Z');
   // rebased by a maintainer: the author's commits keep their authored date
-  assert.equal(activity([commit('alice', '2026-11-01T00:00:00Z', [], '2026-04-01T00:00:00Z'), commit('maintainer', '2026-11-01T00:00:00Z', ['2026-11-01T00:00:00Z'])]), '2026-04-01T00:00:00.000Z');
+  assert.equal(activity(commit({ committedDate: '2026-11-01T00:00:00Z', authoredDate: '2026-04-01T00:00:00Z' }), merge), '2026-04-01T00:00:00.000Z');
   // an unknown committer counts only at the head
-  assert.equal(toPrFacts(raw({ ...withCommit({}), recentCommits: { nodes: [{ commit: { committedDate: '2026-10-01T00:00:00Z', author: { user: null } } }, commit('maintainer', '2026-11-01T00:00:00Z', [])] } })).lastAuthorActivity.toISOString(), '2026-01-01T00:00:00.000Z');
+  assert.equal(activity(commit({ author: { user: null } }), merge), '2026-01-01T00:00:00.000Z');
 });
 
 test('a check suite something other than a push started does not date the push', () => {
-  const f = (...suites: Array<[string, string | null]>) =>
-    toPrFacts(raw({
-      comments: { nodes: [] },
-      reviews: { nodes: [] },
-      recentCommits: { nodes: [{ commit: {
-        committedDate: '2026-03-13T00:00:00Z',
-        author: { user: { login: 'alice' } },
-        checkSuites: { nodes: suites.map(([createdAt, event]) => ({ createdAt, workflowRun: event ? { event } : null })) },
-      } }] },
-    })).lastAuthorActivity.toISOString().slice(0, 10);
+  const f = (...list: Array<[string, string | null]>) =>
+    toPrFacts(raw(headCommit({ checkSuites: suites(...list) }))).lastAuthorActivity.toISOString().slice(0, 10);
   // The push's own suites are gone; a label started this one months later.
-  assert.equal(f(['2026-08-14T00:00:00Z', 'pull_request_target']), '2026-03-13');
+  assert.equal(f(['2026-08-14T00:00:00Z', 'pull_request_target']), '2026-03-01');
   assert.equal(f(['2026-08-14T00:00:00Z', 'pull_request_target'], ['2026-04-02T00:00:00Z', 'pull_request']), '2026-04-02');
   assert.equal(f(['2026-04-03T00:00:00Z', null]), '2026-04-03', 'another app');
 });
 
 test("an author's force-push is activity, someone else's is not", () => {
   const push = (login: string) =>
-    toPrFacts(raw({ ...withCommit({ author: { user: { login: 'bot' } } }), timelineItems: { nodes: [{ __typename: 'HeadRefForcePushedEvent', createdAt: '2026-10-01T00:00:00Z', actor: { login } }] } }));
+    toPrFacts(raw({ ...headCommit({ author: { user: { login: 'bot' } } }), timelineItems: { nodes: [{ __typename: 'HeadRefForcePushedEvent', createdAt: '2026-10-01T00:00:00Z', actor: { login } }] } }));
   assert.equal(push('ALICE').lastAuthorActivity.toISOString(), '2026-10-01T00:00:00.000Z');
   assert.equal(push('maintainer').lastAuthorActivity.toISOString(), '2026-01-01T00:00:00.000Z');
 });
@@ -169,7 +164,7 @@ test("changes requested come from each reviewer's latest opinion, not their hist
 });
 
 test('CI that needs a maintainer to approve it is flagged', () => {
-  const suite = (conclusion: string, slug: string) => withCommit({ checkSuites: { nodes: [{ createdAt: '2026-03-01T00:00:00Z', conclusion, app: { slug } }] } });
+  const suite = (conclusion: string, slug: string) => headChecks({ checkSuites: { nodes: [{ conclusion, app: { slug } }] } });
   assert.equal(toPrFacts(raw(suite('ACTION_REQUIRED', 'github-actions'))).ciAwaitingApproval, true);
   assert.equal(toPrFacts(raw(suite('ACTION_REQUIRED', 'other'))).ciAwaitingApproval, false);
   assert.equal(toPrFacts(raw()).ciAwaitingApproval, false);
@@ -191,6 +186,24 @@ test('toPrFacts maps a deleted author to ghost and a bot author to type Bot', ()
   assert.equal(toPrFacts(raw({ author: { login: 'renovate', __typename: 'Bot' } })).author.type, 'Bot');
 });
 
+test('the query asks for every field and event the job reads', async () => {
+  let query = '';
+  await fetchOpenPrs(async (q: string) => {
+    query = q;
+    return { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: '' }, nodes: [] } } };
+  }, 'o', 'r');
+  // GitHub leaves out what was not asked for, without an error. The fixture is
+  // typed as what fetch.ts reads, so its keys are the fields the query needs.
+  const keys = (v: unknown): string[] =>
+    Array.isArray(v) ? v.flatMap(keys) : v !== null && typeof v === 'object' ? Object.entries(v).flatMap(([k, x]) => [k, ...keys(x)]) : [];
+  const needed = new Set([...keys(raw({ recentCommits: { nodes: [commit({ checkSuites: suites(['', 'push']) })] }, commits: headChecks({ checkSuites: { nodes: [{ conclusion: null, app: { slug: '' } }] } }).commits })), 'pageInfo']);
+  for (const field of needed) assert.match(query, new RegExp(`\\b${field}\\b`), field);
+  for (const type of ['LABELED_EVENT', 'REOPENED_EVENT', 'HEAD_REF_FORCE_PUSHED_EVENT', 'CONVERT_TO_DRAFT_EVENT']) assert.ok(query.includes(type), type);
+  for (const on of ['LabeledEvent', 'ReopenedEvent', 'ConvertToDraftEvent', 'HeadRefForcePushedEvent']) assert.match(query, new RegExp(`on ${on} \\{ createdAt`), on);
+  assert.match(query, /on LabeledEvent \{[^\n]*actor \{ __typename \}/);
+  assert.match(query, /on HeadRefForcePushedEvent \{[^\n]*actor \{ login \}/);
+});
+
 test('fetchOpenPrs follows the cursor until the last page', async () => {
   const cursors: unknown[] = [];
   const pages = [
@@ -208,7 +221,7 @@ test('fetchOpenPrs follows the cursor until the last page', async () => {
 });
 
 test('fetchOpenPrs reads checks past the first 100, so a later failure still counts', async () => {
-  const first = raw(withCommit({ statusCheckRollup: { contexts: { pageInfo: { hasNextPage: true, endCursor: 'k1' }, nodes: [ctxRun('Lint', 'SUCCESS', '2026-03-01T00:00:00Z')] } } }));
+  const first = raw(headChecks({ statusCheckRollup: { contexts: { pageInfo: { hasNextPage: true, endCursor: 'k1' }, nodes: [ctxRun('Lint', 'SUCCESS', '2026-03-01T00:00:00Z')] } } }));
   const calls: Array<Record<string, unknown>> = [];
   const graphql = async (_q: string, vars: Record<string, unknown>) => {
     calls.push(vars);

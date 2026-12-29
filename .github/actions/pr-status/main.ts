@@ -18,15 +18,9 @@ import type { PrFacts } from './types.ts';
 
 // Minimal structural types for the actions/github-script bindings used, so
 // the job keeps zero runtime dependencies.
-interface Summary {
-  addHeading(text: string, level?: number): Summary;
-  addRaw(text: string): Summary;
-  write(): Promise<unknown>;
-}
 interface Core {
   info(message: string): void;
   warning(message: string): void;
-  summary: Summary;
 }
 interface Context {
   repo: { owner: string; repo: string };
@@ -118,7 +112,7 @@ export async function run(
 
   if (cleanup) {
     // Undo the job: take the stale label off every open PR where a bot (this
-    // job, or stale.yaml) put it, so stale.yaml's old rules close none of
+    // job, or stale.yaml) put it, so stale.yaml closes none of
     // them. Labels a person added stay.
     const labelled = prs.filter((pr) => pr.labels.includes(STALE_LABEL) && (lastStaleLabel(pr)?.byBot ?? true));
     core.info(`cleanup${dryRun ? ' (dry run, not applied)' : ''}: ${labelled.length} PRs`);
@@ -140,43 +134,40 @@ export async function run(
   // Warnings posted this run, remembered even if the label then fails, so a
   // PR is never warned twice for the same spell.
   const warnedNow: number[] = [];
-  try {
-    if (!dryRun) {
-      for (const { a, warn } of todo.add) {
-        // Comment before labelling: stale.yaml counts an update after the
-        // label as activity and would take the label straight off.
-        if (warn) {
-          const ok = await write('post the warning', a.pr.number, () =>
-            github.rest.issues.createComment({ owner, repo, issue_number: a.pr.number, body: staleWarning(a) })
-          );
-          if (!ok) continue;
-          warnedNow.push(a.pr.number);
-        }
-        const ok = await write(`add '${STALE_LABEL}'`, a.pr.number, () =>
-          github.rest.issues.addLabels({ owner, repo, issue_number: a.pr.number, labels: [STALE_LABEL] })
+  if (!dryRun) {
+    for (const { a, warn } of todo.add) {
+      // Comment before labelling, so a PR is never labelled without its
+      // warning: if the comment fails, the label waits for the next run.
+      if (warn) {
+        const ok = await write('post the warning', a.pr.number, () =>
+          github.rest.issues.createComment({ owner, repo, issue_number: a.pr.number, body: staleWarning(a) })
         );
-        if (ok) {
-          a.pr.labels.push(STALE_LABEL);
-          a.pr.labelEvents.push({ label: STALE_LABEL, at: now, byBot: true });
-        }
+        if (!ok) continue;
+        warnedNow.push(a.pr.number);
       }
-      for (const a of todo.remove) {
-        if (await removeLabel(a.pr)) a.pr.labels = a.pr.labels.filter((l) => l !== STALE_LABEL);
+      const ok = await write(`add '${STALE_LABEL}'`, a.pr.number, () =>
+        github.rest.issues.addLabels({ owner, repo, issue_number: a.pr.number, labels: [STALE_LABEL] })
+      );
+      if (ok) {
+        a.pr.labels.push(STALE_LABEL);
+        a.pr.labelEvents.push({ label: STALE_LABEL, at: now, byBot: true });
       }
     }
-  } finally {
-    // Always save the report and the memory, even if a write above threw:
-    // losing the record of a warning would mean warning again tomorrow.
-    const state = nextState(prevState, assessments, now, warnedNow);
-    const body = renderReport(assessments, `${owner}/${repo}`, now, { plan: todo, dryRun, state });
-    if (existing) {
-      if (existing.body !== body) {
-        await github.rest.issues.update({ owner, repo, issue_number: existing.number, body });
-      }
-      core.info(`updated status issue #${existing.number}`);
-    } else {
-      const { data } = await github.rest.issues.create({ owner, repo, title: TITLE, body });
-      core.info(`created status issue #${data.number}; pin it in the repository's issue list`);
+    for (const a of todo.remove) {
+      if (await removeLabel(a.pr)) a.pr.labels = a.pr.labels.filter((l) => l !== STALE_LABEL);
     }
+  }
+  // The report also saves the memory. A failed write above only logs, so this
+  // always runs: losing the record of a warning would mean warning again.
+  const state = nextState(prevState, assessments, now, warnedNow);
+  const body = renderReport(assessments, `${owner}/${repo}`, now, { plan: todo, dryRun, state });
+  if (existing) {
+    if (existing.body !== body) {
+      await github.rest.issues.update({ owner, repo, issue_number: existing.number, body });
+    }
+    core.info(`updated status issue #${existing.number}`);
+  } else {
+    const { data } = await github.rest.issues.create({ owner, repo, title: TITLE, body });
+    core.info(`created status issue #${data.number}; pin it in the repository's issue list`);
   }
 }
