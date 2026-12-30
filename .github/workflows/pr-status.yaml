@@ -1,8 +1,10 @@
 name: PR Status
 
-# Daily job: marks open PRs that have waited on their author for 28 days
-# with problem/stale and a warning comment (stale.yaml closes them 14 days
-# later) and rewrites the pinned "PR Status Report" issue.
+# Daily DRY RUN: rewrites the pinned "PR Status Report" issue, which lists what
+# each open PR is waiting for and the label changes the job would make. It
+# changes no PR. Once enabled, it also marks PRs that have waited on their
+# author for 28 days with problem/stale and a warning comment, and stale.yaml
+# closes them 14 days later.
 # The logic is the local composite action .github/actions/pr-status/; see
 # its README.md for the rules, security model, enabling and undoing it.
 #
@@ -10,26 +12,23 @@ name: PR Status
 # workflow definition. It must NEVER check out or execute PR-head code, and
 # PR-controlled strings (titles, labels, logins) are only handled as data.
 
-# DISABLED until the maintainers agree on the rules. To enable the daily
-# dry run, replace `workflow_call` with the commented triggers below.
-# `workflow_call` is only a placeholder that keeps this file a valid
-# workflow: nothing in this repository calls it, so it never runs.
 on:
-  workflow_call:
-  # schedule:
-  #   # Daily at 01:00 UTC, before stale.yaml's 02:00 run: a label added today
-  #   # is then 14 days old at that run 14 days later, so the PR closes on day 42 at the earliest.
-  #   - cron: '0 1 * * *'
-  # workflow_dispatch:
-  #   inputs:
-  #     dry-run:
-  #       description: Change no PR; only update the status issue
-  #       type: boolean
-  #       default: true
-  #     cleanup:
-  #       description: Only remove problem/stale, except where a person added it (to undo the job)
-  #       type: boolean
-  #       default: false
+  schedule:
+    # Daily at 01:00 UTC, before stale.yaml's 02:00 run: a label added today
+    # is then 14 days old at that run 14 days later, so the PR closes on day 42 at the earliest.
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    # For the enabling PR (see README.md, Enabling); until then a manual run
+    # is a dry run too.
+    # inputs:
+    #   dry-run:
+    #     description: Change no PR; only update the status issue
+    #     type: boolean
+    #     default: true
+    #   cleanup:
+    #     description: Only remove problem/stale, except where a person added it (to undo the job)
+    #     type: boolean
+    #     default: false
 
 permissions: {} # default deny; the job grants the minimum it needs
 
@@ -43,11 +42,12 @@ env:
 
 jobs:
   status:
-    name: Label inactive PRs and update the status issue
+    name: Update the PR status issue
+    if: github.repository == 'argoproj/argo-workflows' # not in forks
     runs-on: ubuntu-26.04
     permissions:
       contents: read # checkout of the default branch (scripts, OWNERS, check config)
-      pull-requests: write # add and remove problem/stale, post the warning
+      pull-requests: read # the open PRs; enabling needs write, for the label and the warning
       issues: write # create and edit the status issue
       checks: read # the check runs on each PR's head commit
       actions: read # which event started each check suite, to date pushes
@@ -65,12 +65,11 @@ jobs:
           ref: ${{ github.event.repository.default_branch || 'main' }}
           persist-credentials: false
 
-      - name: Label PRs and update the status issue
+      - name: Update the status issue
         uses: ./.github/actions/pr-status
         with:
-          # DRY RUN until the maintainers have checked its decisions for a
-          # few days: scheduled runs change no PR, they only update the
-          # status issue with the label changes they would make. To enable,
-          # change the fallback below to 'false' (see README.md, Enabling).
-          dry-run: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || 'true' }}
-          cleanup: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.cleanup) || 'false' }}
+          # DRY RUN: changes no PR, only the status issue. To enable, use the
+          # two commented lines instead (see README.md, Enabling).
+          dry-run: 'true'
+          # dry-run: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || 'false' }}
+          # cleanup: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.cleanup) || 'false' }}

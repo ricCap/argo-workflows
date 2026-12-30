@@ -1,7 +1,7 @@
 # PR status job
 
 > [!NOTE]
-> **Disabled.** [`pr-status.yaml`](../../workflows/pr-status.yaml) has no triggers yet. Once they are uncommented it runs daily as a dry run that changes no PR: it only updates the status issue, which lists the label changes it would make. [`pr-reopen.yaml`](../../workflows/pr-reopen.yaml) is disabled and [`stale.yaml`](../../workflows/stale.yaml) is unchanged. See [Enabling](#enabling).
+> **Dry run.** [`pr-status.yaml`](../../workflows/pr-status.yaml) runs daily but changes no PR: it only updates the status issue, which lists the label changes it would make. The labels, warnings and closing described below start only once it is enabled. [`pr-reopen.yaml`](../../workflows/pr-reopen.yaml) is disabled and [`stale.yaml`](../../workflows/stale.yaml) is unchanged. See [Enabling](#enabling).
 
 A local composite action, run daily by [`pr-status.yaml`](../../workflows/pr-status.yaml), that keeps open pull requests moving. It does two things:
 
@@ -96,18 +96,18 @@ What the job must remember between runs is kept in a hidden `<!-- pr-status-stat
 - PR titles and labels are attacker-controlled: they are only escaped into Markdown table cells, never put into shell or scripts.
 - The warning comment carries no PR-controlled text: only dates, the reasons the job computed and check names from `checks.config.json`.
 - The state is read only from the issue `github-actions[bot]` created, and only dates are accepted from it.
-- `permissions: {}` at the top; the job grants `contents: read`, `pull-requests: write` (labels and warning comments), `issues: write` (the status issue), `checks: read` and `actions: read` (which event started a check suite, to date pushes). No secrets beyond `GITHUB_TOKEN`.
+- `permissions: {}` at the top; the job grants `contents: read`, `pull-requests: read` (`write` once enabled, for labels and warning comments), `issues: write` (the status issue), `checks: read` and `actions: read` (which event started a check suite, to date pushes). No secrets beyond `GITHUB_TOKEN`.
 - `pr-reopen.yaml` compares the comment body and logins in the job's `if`; it never runs comment text.
 
 ## Dry run
 
-Scheduled runs are dry runs until enabled: no labels or comments, but the status issue is updated, with a banner and the label changes the job would make, so maintainers can report false positives. A manual run (`workflow_dispatch`) has a `dry-run` box, ticked by default.
+Every run, scheduled or manual, is a dry run until enabled: no labels or comments, but the status issue is updated, with a banner and the label changes the job would make, so maintainers can report false positives. Once enabled, a manual run (`workflow_dispatch`) has a `dry-run` box, ticked by default.
 
 ## Enabling
 
-1. In `pr-status.yaml`, replace `workflow_call` with the commented triggers to start the daily dry run. Let it go for a few days and check its "Label changes" list. Create `lifecycle/keep-open` and `solution/stale` (`problem/stale` exists).
+1. Let the dry run go for a few days and check its "Label changes" list. Create `lifecycle/keep-open` and `solution/stale` (`problem/stale` exists).
 2. In one PR:
-   - in `pr-status.yaml`, change the scheduled `dry-run` fallback from `'true'` to `'false'`;
+   - in `pr-status.yaml`, uncomment the `workflow_dispatch` inputs, replace `dry-run: 'true'` with the two commented lines below it, and change `pull-requests: read` to `write`;
    - in `stale.yaml`, add to the `actions/stale` step:
 
      ```yaml
@@ -133,9 +133,11 @@ Scheduled runs are dry runs until enabled: no labels or comments, but the status
 
 ## Undoing it
 
+While it is a dry run, revert the PR that added it and close the status issue: no PR was changed. Once enabled:
+
 1. Run the workflow by hand with `cleanup` ticked and `dry-run` unticked. It only removes `problem/stale` from open PRs, so stale.yaml closes none of them. Labels a person added stay.
 2. Revert the enabling PR before the next daily run (01:00 UTC), which would otherwise add the labels again. This returns the job to a dry run that changes no PR.
-3. To stop it altogether, put `workflow_call` back in place of the triggers in `pr-status.yaml` and close the status issue.
+3. To stop it altogether, delete `pr-status.yaml` and close the status issue.
 
 ## The action
 
